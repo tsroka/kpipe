@@ -6,6 +6,7 @@
 //! - Uses interface-bound sockets to bypass TUN routing
 
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::Record;
@@ -256,10 +257,47 @@ impl ValidationCache {
     }
 }
 
+/// Builds the hickory upstream resolver for the given network: DNS server IP,
+/// search domains, and an interface-bound runtime provider.
+fn build_upstream_resolver(dns_info: &SystemDnsInfo) -> InterfaceBoundResolver {
+    // Configure resolver to use the upstream DNS server, preserving the
+    // system's search domains so short names get suffix expansion like
+    // system resolution would.
+    let name_server = NameServerConfig::udp(dns_info.ip.into());
+
+    let search: Vec<hickory_proto::rr::Name> = dns_info
+        .search_domains
+        .iter()
+        .filter_map(|d| d.parse().ok())
+        .collect();
+    let resolver_config = ResolverConfig::from_parts(None, search, vec![name_server]);
+
+    let mut resolver_opts = ResolverOpts::default();
+    // Set reasonable timeouts
+    resolver_opts.timeout = Duration::from_secs(5);
+    resolver_opts.attempts = 2;
+
+    // Create the interface-bound runtime provider
+    let runtime_provider = InterfaceBoundRuntimeProvider::new(dns_info.bind_interface.clone());
+
+    let resolver = Resolver::builder_with_config(resolver_config, runtime_provider)
+        .with_options(resolver_opts)
+        .build()
+        .expect("failed to build upstream DNS resolver");
+
+    debug!(
+        "DNS resolver created, bound to interface '{}'",
+        dns_info.bind_interface
+    );
+
+    resolver
+}
+
 /// DNS resolver that handles K8s service resolution and upstream forwarding.
 pub struct DnsResolver {
-    /// The hickory async resolver for upstream queries.
-    upstream_resolver: InterfaceBoundResolver,
+    /// The hickory async resolver for upstream queries. Hot-swapped on
+    /// network changes (e.g. WiFi switch) via [`DnsResolver::reconfigure`].
+    upstream_resolver: ArcSwap<InterfaceBoundResolver>,
     /// Handler for K8s DNS logic.
     dns_handler: Arc<DnsHandler>,
     /// VIP manager for allocating virtual IPs.
@@ -268,6 +306,8 @@ pub struct DnsResolver {
     k8s_client: Arc<K8sClient>,
     /// Cache of recently validated targets to avoid repeated K8s API calls.
     validation_cache: ValidationCache,
+    /// Last applied network state, used to log resolver reconfigurations.
+    last_dns_info: ArcSwap<SystemDnsInfo>,
 }
 
 impl DnsResolver {
@@ -278,43 +318,29 @@ impl DnsResolver {
         vip_manager: VipManager,
         k8s_client: Arc<K8sClient>,
     ) -> Self {
-        // Configure resolver to use the upstream DNS server, preserving the
-        // system's search domains so short names get suffix expansion like
-        // system resolution would.
-        let name_server = NameServerConfig::udp(dns_info.ip.into());
-
-        let search: Vec<hickory_proto::rr::Name> = dns_info
-            .search_domains
-            .iter()
-            .filter_map(|d| d.parse().ok())
-            .collect();
-        let resolver_config = ResolverConfig::from_parts(None, search, vec![name_server]);
-
-        let mut resolver_opts = ResolverOpts::default();
-        // Set reasonable timeouts
-        resolver_opts.timeout = Duration::from_secs(5);
-        resolver_opts.attempts = 2;
-
-        // Create the interface-bound runtime provider
-        let runtime_provider = InterfaceBoundRuntimeProvider::new(dns_info.bind_interface.clone());
-
-        let upstream_resolver = Resolver::builder_with_config(resolver_config, runtime_provider)
-            .with_options(resolver_opts)
-            .build()
-            .expect("failed to build upstream DNS resolver");
-
-        debug!(
-            "DNS resolver created, bound to interface '{}'",
-            dns_info.bind_interface
-        );
+        let upstream_resolver = build_upstream_resolver(&dns_info);
 
         Self {
-            upstream_resolver,
+            upstream_resolver: ArcSwap::from(Arc::new(upstream_resolver)),
             dns_handler,
             vip_manager,
             k8s_client,
             validation_cache: ValidationCache::new(),
+            last_dns_info: ArcSwap::from(Arc::new(dns_info)),
         }
+    }
+
+    /// Rebuilds the upstream resolver for a changed network (e.g. WiFi
+    /// switch): new DNS server IP, bind interface, and search domains.
+    pub fn reconfigure(&self, dns_info: &SystemDnsInfo) {
+        let previous = self.last_dns_info.load();
+        info!(
+            "Reconfiguring DNS resolver: upstream {} -> {}, bind interface {} -> {}",
+            previous.ip, dns_info.ip, previous.bind_interface, dns_info.bind_interface
+        );
+        let resolver = build_upstream_resolver(dns_info);
+        self.upstream_resolver.store(Arc::new(resolver));
+        self.last_dns_info.store(Arc::new(dns_info.clone()));
     }
 
     /// Resolves a DNS query and returns the response message.
@@ -471,11 +497,10 @@ impl DnsResolver {
                 question.name
             );
 
-            match self
-                .upstream_resolver
-                .lookup(&question.name, question.qtype)
-                .await
-            {
+            // Hold the resolver guard across the await so a concurrent
+            // reconfigure() cannot swap the underlying resolver mid-query.
+            let resolver = self.upstream_resolver.load();
+            match resolver.lookup(&question.name, question.qtype).await {
                 Ok(lookup) => {
                     trace!(
                         "Upstream resolved {:?} for {} with {} records",
@@ -534,7 +559,30 @@ impl DnsResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_short_k8s_name, Duration, Instant, ServiceId, TargetId, ValidationCache};
+    use super::{
+        build_upstream_resolver, is_short_k8s_name, Duration, Instant, ServiceId, SystemDnsInfo,
+        TargetId, ValidationCache,
+    };
+
+    #[test]
+    fn test_build_upstream_resolver_offline() {
+        // Building the resolver is lazy (sockets are created per query), so a
+        // bogus IP/interface works offline. Rebuilding on network change must
+        // not panic.
+        let dns_info = SystemDnsInfo {
+            ip: "10.66.0.1".parse().unwrap(),
+            bind_interface: "wlan0".to_string(),
+            search_domains: vec!["home.lan".to_string()],
+        };
+        let _resolver = build_upstream_resolver(&dns_info);
+
+        let changed = SystemDnsInfo {
+            ip: "192.168.1.1".parse().unwrap(),
+            bind_interface: "en0".to_string(),
+            search_domains: vec![],
+        };
+        let _resolver2 = build_upstream_resolver(&changed);
+    }
 
     #[test]
     fn test_validation_cache_fresh_and_expiry() {

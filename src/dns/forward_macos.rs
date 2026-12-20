@@ -11,6 +11,8 @@
 //! This is inspired by the Mullvad VPN implementation:
 //! https://github.com/mullvad/mullvadvpn-app/blob/main/talpid-dns/src/macos.rs
 
+use crate::dns::intercept::{detect_default_interface_name, detect_search_domains, SystemDnsInfo};
+use crate::dns::resolver::DnsResolver;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -260,7 +262,9 @@ pub fn restore_dns_from_backup() -> Result<()> {
         "Restoring DNS settings from backup ({} services)...",
         backup.len()
     );
-    let store = SCDynamicStoreBuilder::new("kpipe-dns-restore").build();
+    let store = SCDynamicStoreBuilder::new("kpipe-dns-restore")
+        .build()
+        .ok_or_else(|| anyhow!("Failed to create SCDynamicStore"))?;
 
     for (path, settings_opt) in &backup {
         match settings_opt {
@@ -322,6 +326,9 @@ pub struct DnsForwarder {
     tun_interface: String,
     /// Shared state protected by mutex.
     state: Arc<Mutex<ForwarderState>>,
+    /// Resolver whose upstream should be re-pointed at the original DHCP
+    /// servers when a network switch changes them.
+    dns_resolver: Arc<DnsResolver>,
     /// Handle to the change monitoring thread.
     monitor_thread: Option<thread::JoinHandle<()>>,
     /// Flag to stop the monitor thread.
@@ -338,12 +345,20 @@ impl DnsForwarder {
     /// * `dns_server_addr` - The IP address of our DNS server (TUN interface IP)
     /// * `dns_port` - The port our DNS server listens on
     /// * `tun_interface` - The name of the TUN interface
-    pub fn new(dns_server_addr: Ipv4Addr, dns_port: u16, tun_interface: String) -> Self {
+    /// * `dns_resolver` - The resolver to re-point at the original DHCP servers
+    ///   when the network changes (e.g. WiFi switch)
+    pub fn new(
+        dns_server_addr: Ipv4Addr,
+        dns_port: u16,
+        tun_interface: String,
+        dns_resolver: Arc<DnsResolver>,
+    ) -> Self {
         Self {
             dns_server_addr,
             dns_port,
             tun_interface,
             state: Arc::new(Mutex::new(ForwarderState::new())),
+            dns_resolver,
             monitor_thread: None,
             should_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             disabled: false,
@@ -363,7 +378,9 @@ impl DnsForwarder {
         );
 
         // Create dynamic store for reading/writing
-        let store = SCDynamicStoreBuilder::new("kpipe-dns-forwarder").build();
+        let store = SCDynamicStoreBuilder::new("kpipe-dns-forwarder")
+            .build()
+            .ok_or_else(|| anyhow!("Failed to create SCDynamicStore"))?;
 
         // Backup current DNS settings
         self.backup_dns_settings(&store)?;
@@ -393,7 +410,9 @@ impl DnsForwarder {
         self.stop_monitor();
 
         // Restore original DNS settings
-        let store = SCDynamicStoreBuilder::new("kpipe-dns-forwarder").build();
+        let store = SCDynamicStoreBuilder::new("kpipe-dns-forwarder")
+            .build()
+            .ok_or_else(|| anyhow!("Failed to create SCDynamicStore"))?;
 
         self.restore_dns_settings(&store)?;
         self.disabled = true;
@@ -514,10 +533,16 @@ impl DnsForwarder {
             .store(false, std::sync::atomic::Ordering::SeqCst);
 
         let should_stop = self.should_stop.clone();
-        let dns_server = self.dns_server_addr.to_string();
+        let ctx = MonitorCtx {
+            dns_server_addr: self.dns_server_addr,
+            dns_port: self.dns_port,
+            state: self.state.clone(),
+            dns_resolver: self.dns_resolver.clone(),
+            last_upstream: None,
+        };
 
         let handle = thread::spawn(move || {
-            run_dns_monitor(should_stop, dns_server);
+            run_dns_monitor(should_stop, ctx);
         });
 
         self.monitor_thread = Some(handle);
@@ -560,35 +585,199 @@ fn state_to_setup_path(state_path: &str) -> Option<String> {
     }
 }
 
+/// Shared context for the SCDynamicStore change callback (lives on the
+/// monitor thread; state/resolver are shared with the rest of the app).
+struct MonitorCtx {
+    /// Our TUN DNS server address (what we enforce).
+    dns_server_addr: Ipv4Addr,
+    /// The port we enforce.
+    dns_port: u16,
+    /// Shared forwarder state (backup map + applied paths).
+    state: Arc<Mutex<ForwarderState>>,
+    /// Resolver to re-point at the original DHCP upstream on network changes.
+    dns_resolver: Arc<DnsResolver>,
+    /// The upstream DHCP server we last reconfigured the resolver to, so we
+    /// only call `reconfigure` when it actually changes.
+    last_upstream: Option<Ipv4Addr>,
+}
+
 /// Callback function for DNS changes.
+///
+/// Reacts to `State:/Network/Service/.*/DNS` changes: new service paths (e.g.
+/// created when switching WiFi networks) are backed up and get our TUN DNS
+/// applied; changed DHCP servers on paths we already manage trigger a backup
+/// refresh, a re-apply, and a resolver reconfigure. Setup-key echoes of our
+/// own writes are ignored.
 fn dns_change_callback(
-    _store: SCDynamicStore,
+    store: SCDynamicStore,
     changed_keys: CFArray<CFString>,
-    expected_dns: &mut String,
+    ctx: &mut MonitorCtx,
 ) {
+    let mut changed_state_paths: Vec<String> = Vec::new();
     for key in changed_keys.iter() {
         let key_str = key.to_string();
-        info!(
-            "DNS configuration changed: {} (expected DNS: {})",
-            key_str, expected_dns
-        );
+        debug!("DNS configuration changed: {}", key_str);
+        if key_str.starts_with("State:/Network/Service/") && key_str.ends_with("/DNS") {
+            changed_state_paths.push(key_str);
+        }
+    }
+    if changed_state_paths.is_empty() {
+        return;
+    }
+    if let Err(e) = handle_service_dns_changes(&store, &changed_state_paths, ctx) {
+        warn!("Failed to handle DNS service change: {}", e);
     }
 }
 
+/// Picks the first usable IPv4 upstream from a list of DNS server strings,
+/// skipping loopback, link-local, and our own VIP-range (198.18.x.x) TUN IP.
+fn pick_upstream_server(servers: &[String]) -> Option<Ipv4Addr> {
+    servers.iter().filter_map(|s| s.parse::<Ipv4Addr>().ok()).find(|ip| {
+        !ip.is_loopback()
+            && !ip.is_link_local()
+            && !(ip.octets()[0] == 198 && ip.octets()[1] == 18)
+    })
+}
+
+/// Handles changed `State:/Network/Service/<UUID>/DNS` entries.
+///
+/// For each changed service path:
+/// - Not yet managed (new network): the current State value is the DHCP
+///   original; it is added additively to the backup, persisted, and our TUN
+///   DNS is applied to the State and Setup paths.
+/// - Already managed: if the State servers differ from the stored original,
+///   DHCP handed out different servers; the stored original is refreshed and
+///   TUN DNS is re-applied.
+///
+/// If the original DHCP upstream changed, the resolver is reconfigured to the
+/// first usable server of the most recently changed service.
+fn handle_service_dns_changes(
+    store: &SCDynamicStore,
+    changed_paths: &[String],
+    ctx: &mut MonitorCtx,
+) -> Result<()> {
+    let tun_ip = ctx.dns_server_addr.to_string();
+    let mut upstream_candidate: Option<Ipv4Addr> = None;
+
+    {
+        let mut state = ctx
+            .state
+            .lock()
+            .map_err(|e| anyhow!("Mutex poisoned: {:?}", e))?;
+
+        for path in changed_paths {
+            let Some(current) = DnsSettings::load(store, path) else {
+                continue;
+            };
+
+            // Skip echoes of our own writes: State showing only our TUN IP
+            // means this change was caused by us.
+            if current.server_addresses.iter().all(|s| s == &tun_ip) {
+                continue;
+            }
+
+            let stored = state.backup.get(path).and_then(|o| o.as_ref());
+            let original = match stored {
+                // New service path (e.g. WiFi switch): current State value is
+                // the DHCP original, captured before we overwrite it.
+                None => {
+                    info!("New network service detected, backing up DNS: {}", path);
+                    current.clone()
+                }
+                Some(stored) if stored.server_addresses == current.server_addresses => {
+                    // State flipped but the servers are unchanged; nothing to do.
+                    continue;
+                }
+                Some(stored) => {
+                    info!(
+                        "DHCP DNS changed for {}: {:?} -> {:?}",
+                        path, stored.server_addresses, current.server_addresses
+                    );
+                    current.clone()
+                }
+            };
+
+            // Back up additively (never clobber other paths' entries).
+            state.backup.insert(path.clone(), Some(original.clone()));
+            if let Some(setup_path) = state_to_setup_path(path) {
+                state.backup
+                    .entry(setup_path.clone())
+                    .or_insert_with(|| DnsSettings::load(store, &setup_path));
+            }
+
+            // Apply our TUN DNS to both the State and Setup paths.
+            let settings = DnsSettings::new(vec![tun_ip.clone()], ctx.dns_port, path.clone());
+            if let Err(e) = settings.save(store) {
+                warn!("Failed to apply DNS for {}: {}", path, e);
+            }
+            if let Some(setup_path) = state_to_setup_path(path) {
+                let setup_settings =
+                    DnsSettings::new(vec![tun_ip.clone()], ctx.dns_port, setup_path.clone());
+                if let Err(e) = setup_settings.save(store) {
+                    warn!("Failed to apply DNS for {}: {}", setup_path, e);
+                }
+            }
+
+            // The first usable server of the most recently changed service is
+            // the new upstream for the resolver.
+            if upstream_candidate.is_none() {
+                upstream_candidate = pick_upstream_server(&original.server_addresses);
+            }
+        }
+
+        // Persist the (possibly extended) backup for crash recovery.
+        save_backup_to_file(&state.backup)?;
+    }
+
+    if let Some(ip) = upstream_candidate {
+        if ctx.last_upstream != Some(ip) {
+            let bind_interface = match detect_default_interface_name() {
+                Ok(iface) => iface,
+                Err(e) => {
+                    warn!(
+                        "Failed to detect default interface, skipping resolver reconfigure to {}: {}",
+                        ip, e
+                    );
+                    return Ok(());
+                }
+            };
+            info!(
+                "Re-pointing DNS resolver upstream to {} via {}",
+                ip, bind_interface
+            );
+            ctx.dns_resolver.reconfigure(&SystemDnsInfo {
+                ip,
+                bind_interface,
+                search_domains: detect_search_domains(),
+            });
+            ctx.last_upstream = Some(ip);
+        }
+    }
+
+    Ok(())
+}
+
 /// Runs the DNS change monitor in a background thread.
-fn run_dns_monitor(should_stop: Arc<std::sync::atomic::AtomicBool>, expected_dns: String) {
+fn run_dns_monitor(
+    should_stop: Arc<std::sync::atomic::AtomicBool>,
+    ctx: MonitorCtx,
+) {
     info!("DNS change monitor started");
 
     // Create callback context
     let context = SCDynamicStoreCallBackContext {
         callout: dns_change_callback,
-        info: expected_dns,
+        info: ctx,
     };
 
     // Build dynamic store with callback
-    let store = SCDynamicStoreBuilder::new("kpipe-dns-monitor")
+    let Some(store) = SCDynamicStoreBuilder::new("kpipe-dns-monitor")
         .callback_context(context)
-        .build();
+        .build()
+    else {
+        warn!("Failed to create SCDynamicStore for DNS monitor");
+        return;
+    };
 
     // Set up notification keys
     let patterns = vec![
@@ -606,7 +795,10 @@ fn run_dns_monitor(should_stop: Arc<std::sync::atomic::AtomicBool>, expected_dns
     }
 
     // Add to run loop
-    let run_loop_source = store.create_run_loop_source();
+    let Some(run_loop_source) = store.create_run_loop_source() else {
+        warn!("Failed to create run loop source for DNS monitor");
+        return;
+    };
     let run_loop = CFRunLoop::get_current();
 
     unsafe {
@@ -636,9 +828,10 @@ pub fn setup_dns_forward(
     tun_ip: Ipv4Addr,
     tun_name: String,
     shutdown_notify: Arc<Notify>,
+    dns_resolver: Arc<DnsResolver>,
 ) -> Result<JoinHandle<Result<()>>> {
     // Create and enable the DNS forwarder
-    let forwarder = DnsForwarder::new(tun_ip, DNS_PORT, tun_name);
+    let forwarder = DnsForwarder::new(tun_ip, DNS_PORT, tun_name, dns_resolver);
 
     let handle = forwarder.enable(shutdown_notify)?;
     info!(

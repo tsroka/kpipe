@@ -25,6 +25,7 @@ use crate::dns::resolver::DnsResolver;
 use crate::stack::{AcceptedConnection, UdpPacket};
 use dns::intercept;
 use dns::intercept::{DnsInterceptor, DnsMode};
+use dns::watch::NetworkWatcher;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use k8s::{K8sClient, PodEndpoint};
@@ -33,6 +34,7 @@ use stack::NetworkStack;
 use std::time::Duration;
 use tokio::select;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -249,7 +251,7 @@ async fn main() -> Result<()> {
     }
 
     // Set up DNS based on mode
-    let dns_resolver: Option<DnsResolver> = match args.dns_mode {
+    let dns_resolver: Option<Arc<DnsResolver>> = match args.dns_mode {
         DnsMode::Disabled => {
             info!("DNS interception is disabled");
             None
@@ -259,19 +261,28 @@ async fn main() -> Result<()> {
                 .await
                 .context("Failed to detect system dns configuration.")?;
             info!("Enabled TUN DNS resolver, system configuration: {dns_info}.");
-            let resolver = DnsResolver::new(
+            let resolver = Arc::new(DnsResolver::new(
                 dns_info.clone(),
                 dns_handler.clone(),
                 vip_manager.clone(),
                 k8s_client.clone(),
-            );
+            ));
+
+            // Watch for network changes (e.g. WiFi switch) and broadcast the
+            // new system DNS state to the resolver and route-refresh tasks.
+            let (watcher, watcher_handle) = NetworkWatcher::spawn(dns_info.clone());
 
             let handle_or_err = match dns_mode {
                 DnsMode::Disabled => unreachable!(), // We already handled this above
                 DnsMode::TunRoute => {
                     info!("Setting up DNS interception (tun_route mode)...");
 
-                    setup_dns_tun_route(tun_name.clone(), &dns_info, shutdown_notify.clone())
+                    setup_dns_tun_route(
+                        tun_name.clone(),
+                        &dns_info,
+                        shutdown_notify.clone(),
+                        watcher.subscribe(),
+                    )
                 }
                 #[cfg(target_os = "macos")]
                 DnsMode::Forward => {
@@ -284,6 +295,7 @@ async fn main() -> Result<()> {
                         tun_ip,
                         tun_name.clone(),
                         shutdown_notify.clone(),
+                        resolver.clone(),
                     )
                 }
                 #[cfg(target_os = "linux")]
@@ -297,6 +309,7 @@ async fn main() -> Result<()> {
                         tun_ip,
                         tun_name.clone(),
                         shutdown_notify.clone(),
+                        resolver.clone(),
                     )
                     .await
                 }
@@ -307,6 +320,45 @@ async fn main() -> Result<()> {
             };
             let handle = handle_or_err.context("Failed to set up DNS interception")?;
             components.push(handle);
+
+            // Keep the watcher task alive until shutdown. `components` expects
+            // JoinHandle<Result<()>>, so wrap the bare handle.
+            components.push(tokio::spawn(async move {
+                let _ = watcher_handle.await;
+                Ok(())
+            }));
+
+            // Hot-swap the upstream resolver on network changes (WiFi switch).
+            let reconfigure_resolver = resolver.clone();
+            let mut reconfigure_rx = watcher.subscribe();
+            components.push(tokio::spawn(async move {
+                loop {
+                    match reconfigure_rx.recv().await {
+                        Ok(info) => {
+                            // In forward mode the system DNS is overwritten with
+                            // the TUN IP (198.18.x.1); re-pointing the upstream
+                            // resolver at ourselves would loop. Skip those; the
+                            // forward modules handle their own upstream updates
+                            // in a later phase.
+                            if info.ip.octets()[0] == 198 && info.ip.octets()[1] == 18 {
+                                debug!(
+                                    "Ignoring network change: DNS {} is our TUN IP (forward mode)",
+                                    info.ip
+                                );
+                                continue;
+                            }
+                            info!("Network change detected, reconfiguring DNS resolver: {}", info);
+                            reconfigure_resolver.reconfigure(&info);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("DNS reconfigure lagged, missed {} events", n);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                Ok(())
+            }));
+
             Some(resolver)
         }
     };
@@ -424,13 +476,33 @@ fn setup_dns_tun_route(
     tun_name: String,
     dns_info: &SystemDnsInfo,
     shutdown_notify: Arc<Notify>,
+    mut dns_rx: broadcast::Receiver<SystemDnsInfo>,
 ) -> Result<JoinHandle<Result<()>>> {
     let mut interceptor = DnsInterceptor::new(tun_name);
     interceptor.enable(dns_info)?;
     let handle = tokio::spawn(async move {
-        shutdown_notify.notified().await;
-        debug!("Removing DNS tun route");
-        interceptor.disable()
+        loop {
+            tokio::select! {
+                _ = shutdown_notify.notified() => {
+                    debug!("Removing DNS tun route");
+                    return interceptor.disable();
+                }
+                recv = dns_rx.recv() => {
+                    match recv {
+                        Ok(info) => {
+                            if let Err(e) = interceptor.refresh(&info) {
+                                warn!("Failed to refresh DNS route after network change: {}", e);
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            warn!("DNS route refresh lagged, missed {} events", n)
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        Ok(())
     });
     Ok(handle)
 }
@@ -472,10 +544,9 @@ async fn dns_responder(
 async fn udp_loop(
     mut udp_rx: Receiver<UdpPacket>,
     udp_tx: Sender<UdpPacket>,
-    dns_resolver: Option<DnsResolver>,
+    dns_resolver: Option<Arc<DnsResolver>>,
     shutdown: Arc<Notify>,
 ) {
-    let dns_resolver = dns_resolver.map(Arc::new);
     loop {
         tokio::select! {
             // Handle new UDP packets

@@ -5,3 +5,4 @@ pub mod forward_macos;
 pub mod intercept;
 pub mod query;
 pub mod resolver;
+pub mod watch;

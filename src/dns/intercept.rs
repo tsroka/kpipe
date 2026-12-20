@@ -132,6 +132,21 @@ impl DnsInterceptor {
         Ok(())
     }
 
+    /// Re-applies interception for a changed network: removes the old host
+    /// route and adds one for the new DNS server.
+    pub fn refresh(&mut self, dns_info: &SystemDnsInfo) -> Result<()> {
+        // Mirror enable()'s guard: nothing to route for loopback/VIP-range DNS.
+        if dns_info.ip.is_loopback() || is_in_vip_range(dns_info.ip) {
+            warn!(
+                "Skipping DNS route refresh for {} - it's localhost or in VIP range",
+                dns_info.ip
+            );
+            return Ok(());
+        }
+        self.remove_dns_route()?;
+        self.enable(dns_info)
+    }
+
     #[cfg(target_os = "macos")]
     fn add_dns_route(&mut self, dns_ip: Ipv4Addr) -> Result<()> {
         let dns_ip = dns_ip.to_string();
@@ -284,7 +299,7 @@ fn detect_dns_from_resolv_conf() -> Result<Ipv4Addr> {
 
 /// Detects system search domains.
 #[cfg(target_os = "macos")]
-fn detect_search_domains() -> Vec<String> {
+pub fn detect_search_domains() -> Vec<String> {
     // On macOS, scutil --dns reports per-resolver "search domain[n]" entries.
     if let Ok(output) = Command::new("scutil").args(["--dns"]).output() {
         let stdout = String::from_utf8_lossy(&output.stdout);
