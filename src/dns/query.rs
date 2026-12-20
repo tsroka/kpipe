@@ -4,7 +4,7 @@
 //! and returning virtual IP addresses as responses.
 
 use anyhow::{anyhow, Result};
-use hickory_proto::op::{Header, Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{DNSClass, RData, Record, RecordType};
 use std::net::{IpAddr, Ipv4Addr};
@@ -33,7 +33,7 @@ impl DnsQuery {
             Message::from_vec(data).map_err(|e| anyhow!("Failed to parse DNS message: {}", e))?;
 
         // Check if this is a query (not a response)
-        if message.message_type() != MessageType::Query {
+        if message.metadata.message_type != MessageType::Query {
             return Err(anyhow!("Not a DNS query (message type is response)"));
         }
 
@@ -43,7 +43,7 @@ impl DnsQuery {
     /// Returns all questions in this query.
     pub fn questions(&self) -> Vec<DnsQuestion> {
         self.message
-            .queries()
+            .queries
             .iter()
             .map(|q| DnsQuestion {
                 name: q.name().to_string().trim_end_matches('.').to_string(),
@@ -64,17 +64,14 @@ impl DnsQuery {
     /// types (or with no matching address) get an empty answer section with
     /// NOERROR, which lets clients fall back to the other record type.
     pub fn build_response_with_ips(&self, ips: impl Iterator<Item = IpAddr>) -> Message {
-        let mut response = Message::new();
-
-        // Set up the response header
-        let mut header = Header::response_from_request(self.message.header());
-        header.set_authoritative(false); // Not authoritative for forwarded responses
-        header.set_recursion_available(true);
-        header.set_response_code(ResponseCode::NoError);
-        response.set_header(header);
+        let mut response =
+            Message::response(self.message.metadata.id, self.message.metadata.op_code);
+        response.metadata.authoritative = false; // Not authoritative for forwarded responses
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = ResponseCode::NoError;
 
         // Copy the queries from the original message
-        for query in self.message.queries() {
+        for query in &self.message.queries {
             response.add_query(query.clone());
         }
 
@@ -82,7 +79,7 @@ impl DnsQuery {
         let mut count = 0;
 
         // Answer each A/AAAA question with the addresses matching its qtype
-        for query in self.message.queries() {
+        for query in &self.message.queries {
             let qtype = query.query_type();
             if qtype != RecordType::A && qtype != RecordType::AAAA {
                 continue;
@@ -100,7 +97,7 @@ impl DnsQuery {
                     IpAddr::V6(v6) => RData::AAAA(AAAA(*v6)),
                 };
                 let mut record = Record::from_rdata(query.name().clone(), 60, rdata);
-                record.set_dns_class(DNSClass::IN);
+                record.dns_class = DNSClass::IN;
                 response.add_answer(record);
                 count += 1;
             }
@@ -120,17 +117,14 @@ impl DnsQuery {
 
     /// Builds a DNS response with the given records (for forwarded responses).
     pub fn build_response_with_records(&self, records: &[Record]) -> Message {
-        let mut response = Message::new();
-
-        // Set up the response header
-        let mut header = Header::response_from_request(self.message.header());
-        header.set_authoritative(false); // Not authoritative for forwarded responses
-        header.set_recursion_available(true);
-        header.set_response_code(ResponseCode::NoError);
-        response.set_header(header);
+        let mut response =
+            Message::response(self.message.metadata.id, self.message.metadata.op_code);
+        response.metadata.authoritative = false; // Not authoritative for forwarded responses
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = ResponseCode::NoError;
 
         // Copy the queries from the original message
-        for query in self.message.queries() {
+        for query in &self.message.queries {
             response.add_query(query.clone());
         }
 
@@ -153,17 +147,14 @@ impl DnsQuery {
 
     /// Builds a DNS error response with the given response code.
     pub fn build_error_response(&self, rcode: ResponseCode) -> Message {
-        let mut response = Message::new();
-
-        // Set up the response header with the error code
-        let mut header = Header::response_from_request(self.message.header());
-        header.set_authoritative(false);
-        header.set_recursion_available(true);
-        header.set_response_code(rcode);
-        response.set_header(header);
+        let mut response =
+            Message::response(self.message.metadata.id, self.message.metadata.op_code);
+        response.metadata.authoritative = false;
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = rcode;
 
         // Copy the queries from the original message
-        for query in self.message.queries() {
+        for query in &self.message.queries {
             response.add_query(query.clone());
         }
 
@@ -182,17 +173,14 @@ impl DnsQuery {
     /// Builds an empty DNS response (NOERROR with no answers).
     /// Used when the name exists but has no A records (e.g., IPv6-only).
     pub fn build_empty_response(&self) -> Message {
-        let mut response = Message::new();
-
-        // Set up the response header - NOERROR but with no answers
-        let mut header = Header::response_from_request(self.message.header());
-        header.set_authoritative(false);
-        header.set_recursion_available(true);
-        header.set_response_code(ResponseCode::NoError);
-        response.set_header(header);
+        let mut response =
+            Message::response(self.message.metadata.id, self.message.metadata.op_code);
+        response.metadata.authoritative = false;
+        response.metadata.recursion_available = true;
+        response.metadata.response_code = ResponseCode::NoError;
 
         // Copy the queries from the original message
-        for query in self.message.queries() {
+        for query in &self.message.queries {
             response.add_query(query.clone());
         }
 
@@ -225,16 +213,10 @@ pub(crate) fn extract_transaction_id(dns_data: &[u8]) -> u16 {
 pub fn build_formerr_response(dns_data: &[u8]) -> Message {
     let id = extract_transaction_id(dns_data);
 
-    let mut response = Message::new();
-
-    // Set up a minimal response header with FORMERR
-    let mut header = Header::new();
-    header.set_id(id);
-    header.set_message_type(MessageType::Response);
-    header.set_authoritative(false);
-    header.set_recursion_available(true);
-    header.set_response_code(ResponseCode::FormErr);
-    response.set_header(header);
+    let mut response = Message::response(id, OpCode::Query);
+    response.metadata.authoritative = false;
+    response.metadata.recursion_available = true;
+    response.metadata.response_code = ResponseCode::FormErr;
 
     debug!(
         "Built FORMERR response for unparseable query (id={}, data_len={})",
@@ -252,16 +234,10 @@ pub fn build_formerr_response(dns_data: &[u8]) -> Message {
 pub fn build_servfail_response(dns_data: &[u8]) -> Message {
     let id = extract_transaction_id(dns_data);
 
-    let mut response = Message::new();
-
-    // Set up a minimal response header with SERVFAIL
-    let mut header = Header::new();
-    header.set_id(id);
-    header.set_message_type(MessageType::Response);
-    header.set_authoritative(false);
-    header.set_recursion_available(true);
-    header.set_response_code(ResponseCode::ServFail);
-    response.set_header(header);
+    let mut response = Message::response(id, OpCode::Query);
+    response.metadata.authoritative = false;
+    response.metadata.recursion_available = true;
+    response.metadata.response_code = ResponseCode::ServFail;
 
     debug!(
         "Built SERVFAIL response for failed query (id={}, data_len={})",
@@ -506,10 +482,10 @@ mod tests {
         let response = query.build_response(ip);
 
         // Verify the response is valid
-        assert_eq!(response.message_type(), MessageType::Response);
-        assert_eq!(response.answers().len(), 1);
+        assert_eq!(response.metadata.message_type, MessageType::Response);
+        assert_eq!(response.answers.len(), 1);
 
-        match response.answers()[0].data() {
+        match response.answers[0].data {
             RData::A(a) => assert_eq!(a.0, ip),
             _ => panic!("Expected A record in response"),
         }
@@ -702,11 +678,8 @@ mod tests {
         // Build an AAAA query for a K8s service name
         let name = Name::from_str("backend.default.svc.cluster.local.").unwrap();
         let query = Query::query(name, RecordType::AAAA);
-        let mut message = Message::new();
-        message.set_id(1234);
-        message.set_message_type(MessageType::Query);
-        message.set_op_code(OpCode::Query);
-        message.set_recursion_desired(true);
+        let mut message = Message::new(1234, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
         message.add_query(query);
         let packet = message.to_vec().unwrap();
 
@@ -714,15 +687,15 @@ mod tests {
         // Only a v4 VIP is available (as in production): the AAAA question
         // must get an empty answer section, not an A record.
         let response = parsed.build_response(Ipv4Addr::new(198, 18, 0, 1));
-        assert_eq!(response.answers().len(), 0);
-        assert_eq!(response.response_code(), ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 0);
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
 
         // With a v6 address available, it must be answered as AAAA.
         let response = parsed.build_response_with_ips(std::iter::once(IpAddr::V6(
             std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
         )));
-        assert_eq!(response.answers().len(), 1);
-        match response.answers()[0].data() {
+        assert_eq!(response.answers.len(), 1);
+        match response.answers[0].data {
             RData::AAAA(a) => assert_eq!(a.0, std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
             _ => panic!("Expected AAAA record in response"),
         }
@@ -737,11 +710,8 @@ mod tests {
         let name = Name::from_str(&format!("{}.", domain)).unwrap();
         let query = Query::query(name, RecordType::A);
 
-        let mut message = Message::new();
-        message.set_id(1234);
-        message.set_message_type(MessageType::Query);
-        message.set_op_code(OpCode::Query);
-        message.set_recursion_desired(true);
+        let mut message = Message::new(1234, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
         message.add_query(query);
 
         message.to_vec().unwrap()

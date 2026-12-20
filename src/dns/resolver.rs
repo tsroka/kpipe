@@ -9,13 +9,11 @@ use anyhow::Result;
 use dashmap::DashMap;
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::Record;
-use hickory_proto::runtime::iocompat::AsyncIoTokioAsStd;
-use hickory_proto::runtime::{RuntimeProvider, Spawn, TokioTime};
-use hickory_proto::xfer::Protocol;
-use hickory_proto::ProtoError;
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
-use hickory_resolver::name_server::GenericConnector;
-use hickory_resolver::{ResolveError, Resolver};
+use hickory_resolver::net::runtime::iocompat::AsyncIoTokioAsStd;
+use hickory_resolver::net::runtime::{RuntimeProvider, Spawn, TokioTime};
+use hickory_resolver::net::NetError;
+use hickory_resolver::Resolver;
 use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 use std::future::Future;
 use std::io;
@@ -68,10 +66,7 @@ impl InterfaceBoundHandle {
 }
 
 impl Spawn for InterfaceBoundHandle {
-    fn spawn_bg<F>(&mut self, future: F)
-    where
-        F: Future<Output = Result<(), ProtoError>> + Send + 'static,
-    {
+    fn spawn_bg(&mut self, future: impl Future<Output = ()> + Send + 'static) {
         tokio::spawn(future);
     }
 }
@@ -157,7 +152,7 @@ impl RuntimeProvider for InterfaceBoundRuntimeProvider {
             let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(SockProtocol::TCP))?;
             bind_socket_to_interface(&socket, &interface_name)?;
             socket.set_nonblocking(true)?;
-            socket.set_nodelay(true)?;
+            socket.set_tcp_nodelay(true)?;
 
             // Initiate non-blocking connect
             match socket.connect(&server_addr.into()) {
@@ -204,7 +199,7 @@ impl RuntimeProvider for InterfaceBoundRuntimeProvider {
 }
 
 /// Type alias for our custom resolver.
-pub type InterfaceBoundResolver = Resolver<GenericConnector<InterfaceBoundRuntimeProvider>>;
+pub type InterfaceBoundResolver = Resolver<InterfaceBoundRuntimeProvider>;
 
 /// Returns true if a DNS name looks like a short K8s name (2 or 3 labels,
 /// no explicit K8s suffix like `.svc`). Such names may also be real external
@@ -286,8 +281,7 @@ impl DnsResolver {
         // Configure resolver to use the upstream DNS server, preserving the
         // system's search domains so short names get suffix expansion like
         // system resolution would.
-        let name_server =
-            NameServerConfig::new(SocketAddr::new(dns_info.ip.into(), 53), Protocol::Udp);
+        let name_server = NameServerConfig::udp(dns_info.ip.into());
 
         let search: Vec<hickory_proto::rr::Name> = dns_info
             .search_domains
@@ -303,11 +297,11 @@ impl DnsResolver {
 
         // Create the interface-bound runtime provider
         let runtime_provider = InterfaceBoundRuntimeProvider::new(dns_info.bind_interface.clone());
-        let connector = GenericConnector::new(runtime_provider);
 
-        let upstream_resolver = Resolver::builder_with_config(resolver_config, connector)
+        let upstream_resolver = Resolver::builder_with_config(resolver_config, runtime_provider)
             .with_options(resolver_opts)
-            .build();
+            .build()
+            .expect("failed to build upstream DNS resolver");
 
         debug!(
             "DNS resolver created, bound to interface '{}'",
@@ -468,7 +462,7 @@ impl DnsResolver {
         }
 
         let mut records: Vec<Record> = Vec::new();
-        let mut first_error: Option<ResolveError> = None;
+        let mut first_error: Option<NetError> = None;
 
         for question in &questions {
             trace!(
@@ -487,9 +481,9 @@ impl DnsResolver {
                         "Upstream resolved {:?} for {} with {} records",
                         question.qtype,
                         question.name,
-                        lookup.records().len()
+                        lookup.answers().len()
                     );
-                    records.extend(lookup.records().iter().cloned());
+                    records.extend(lookup.answers().iter().cloned());
                 }
                 Err(e) => {
                     if first_error.is_none() {

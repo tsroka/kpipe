@@ -19,8 +19,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use zbus::{MatchRule, MessageStream, Connection};
-use zvariant::OwnedObjectPath;
+use zbus::{MatchRule, MessageStream, Connection, OwnedObjectPath, OwnedVariant};
 
 use futures::stream::StreamExt;
 
@@ -475,14 +474,16 @@ async fn monitor_dns_changes(
     // This will match any property change on any Link interface
     let match_rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(RESOLVE_BUS_NAME)?
-        .interface("org.freedesktop.DBus.Properties")?
-        .member("PropertiesChanged")?
-        .path_namespace("/org/freedesktop/resolve1/link")?
-        .build();
+        .sender(RESOLVE_BUS_NAME)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .path_namespace("/org/freedesktop/resolve1/link")
+        .build()?;
 
     // Create a message stream for the match rule
-    let mut stream = MessageStream::for_match_rule(match_rule, &connection, Some(100)).await?;
+    let mut stream =
+        MessageStream::for_match_rule(match_rule, &connection, Some(100.try_into().unwrap()))
+            .await?;
 
     debug!("Subscribed to DNS property change signals");
 
@@ -508,7 +509,7 @@ async fn monitor_dns_changes(
                     // PropertiesChanged signal format: (interface_name, changed_properties, invalidated_properties)
                     match msg.body().deserialize::<(
                         String,
-                        std::collections::HashMap<String, zvariant::OwnedValue>,
+                        std::collections::HashMap<String, OwnedVariant>,
                         Vec<String>,
                     )>() {
                         Ok((interface_name, changed_props, _invalidated)) => {
