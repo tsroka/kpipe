@@ -1,7 +1,8 @@
 //! Common types and traits shared between network stack implementations.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -202,7 +203,10 @@ pub struct StackComponents<B: StackBackend> {
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> NetworkStack<T> {
     /// Creates a new network stack using the given TUN device and backend.
-    pub async fn create<B>(device: AsyncDevice) -> Result<Self>
+    ///
+    /// `tun_mtu` is the MTU of the TUN device; packets from the stack larger
+    /// than this are IPv4-fragmented before being written to the TUN device.
+    pub async fn create<B>(device: AsyncDevice, tun_mtu: u16) -> Result<Self>
     where
         B: StackBackend<InnerTcpStream = T>,
     {
@@ -217,6 +221,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> NetworkStack<T> {
             device,
             components.packet_sink,
             components.packet_stream,
+            tun_mtu,
         ));
 
         // Spawn the TCP connection handling task
@@ -260,10 +265,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> NetworkStack<T> {
 
 /// Bridge between TUN device and the network stack.
 /// Reads packets from TUN and sends to Stack, reads from Stack and sends to TUN.
+///
+/// IPv4 fragmentation is handled here because the userspace stack does not
+/// reassemble fragments: inbound fragments are reassembled before being sent
+/// to the stack, and outbound packets larger than the TUN MTU are fragmented
+/// before being written to the TUN device.
 async fn run_tun_stack_bridge<Si, St, E>(
     device: AsyncDevice,
     mut stack_sink: Si,
     mut stack_stream: St,
+    tun_mtu: u16,
 ) where
     Si: Sink<Vec<u8>> + Unpin + Send,
     St: Stream<Item = Result<Vec<u8>, E>> + Unpin + Send,
@@ -274,6 +285,7 @@ async fn run_tun_stack_bridge<Si, St, E>(
     // Task: TUN -> Stack
     let tun_to_stack = async {
         let mut buf = vec![0u8; 65535];
+        let mut reassembler = Ipv4Reassembler::new();
         loop {
             match tun_reader.read(&mut buf).await {
                 Ok(0) => {
@@ -281,7 +293,12 @@ async fn run_tun_stack_bridge<Si, St, E>(
                     break;
                 }
                 Ok(n) => {
-                    let packet = buf[..n].to_vec();
+                    // Reassemble IPv4 fragments; None means the fragment is
+                    // incomplete and more fragments are expected.
+                    let packet = match reassembler.push(&buf[..n]) {
+                        Some(packet) => packet,
+                        None => continue,
+                    };
                     if let Err(_e) = stack_sink.send(packet).await {
                         error!("Failed to send packet to stack");
                         break;
@@ -300,9 +317,12 @@ async fn run_tun_stack_bridge<Si, St, E>(
         while let Some(result) = stack_stream.next().await {
             match result {
                 Ok(packet) => {
-                    if let Err(e) = tun_writer.write_all(&packet).await {
-                        error!("TUN write error: {}", e);
-                        break;
+                    // Fragment oversized packets to fit the TUN MTU. Write
+                    // errors are non-fatal: log and keep serving the stream.
+                    for fragment in fragment_ipv4(&packet, tun_mtu) {
+                        if let Err(e) = tun_writer.write_all(&fragment).await {
+                            warn!("TUN write error: {}", e);
+                        }
                     }
                 }
                 Err(e) => {
@@ -313,14 +333,245 @@ async fn run_tun_stack_bridge<Si, St, E>(
         }
     };
 
-    tokio::select! {
-        _ = tun_to_stack => {
-            trace!("TUN->Stack task ended");
-        }
-        _ = stack_to_tun => {
-            trace!("Stack->TUN task ended");
+    let (_, _) = futures::future::join(tun_to_stack, stack_to_tun).await;
+    trace!("TUN<->Stack bridge ended");
+}
+
+// ============================================================================
+// IPv4 Fragmentation Helpers
+// ============================================================================
+
+/// Maximum number of in-flight IPv4 reassembly datagrams.
+const MAX_REASSEMBLY_SLOTS: usize = 64;
+
+/// Computes the IPv4 header checksum (RFC 791) over `header`.
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for chunk in header.chunks(2) {
+        let word = u16::from_be_bytes([chunk[0], *chunk.last().unwrap_or(&0)]);
+        sum += word as u32;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !sum as u16
+}
+
+/// Rewrites the total length / flags / fragment offset fields of an IPv4
+/// header (in place) and recomputes the header checksum.
+fn patch_ipv4_frag_fields(header: &mut [u8], total_len: u16, mf: bool, frag_offset: u16) {
+    header[2..4].copy_from_slice(&total_len.to_be_bytes());
+    let flags_offset = (if mf { 0x2000 } else { 0 }) | (frag_offset & 0x1FFF);
+    header[6..8].copy_from_slice(&flags_offset.to_be_bytes());
+    header[10..12].copy_from_slice(&[0, 0]);
+    let checksum = ipv4_checksum(header);
+    header[10..12].copy_from_slice(&checksum.to_be_bytes());
+}
+
+/// Parsed fragment fields of an IPv4 packet that is actually fragmented
+/// (MF set or frag_offset > 0). Returns `None` for non-IPv4 packets,
+/// truncated packets, and unfragmented IPv4 packets.
+fn parse_ipv4_fragment(packet: &[u8]) -> Option<Ipv4Fragment> {
+    if packet.len() < 20 {
+        return None;
+    }
+    if packet[0] >> 4 != 4 {
+        return None;
+    }
+    let ihl = (packet[0] & 0x0F) as usize * 4;
+    if ihl < 20 || packet.len() < ihl {
+        return None;
+    }
+    let flags_offset = u16::from_be_bytes([packet[6], packet[7]]);
+    let mf = flags_offset & 0x2000 != 0;
+    let frag_offset = (flags_offset & 0x1FFF) * 8;
+    if frag_offset == 0 && !mf {
+        return None; // unfragmented IPv4 packet
+    }
+    Some(Ipv4Fragment {
+        ihl,
+        mf,
+        frag_offset,
+        id: u16::from_be_bytes([packet[4], packet[5]]),
+        proto: packet[9],
+        src: Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]),
+        dst: Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]),
+    })
+}
+
+/// Fragment-relevant fields of an IPv4 header.
+struct Ipv4Fragment {
+    /// Header length in bytes (including options).
+    ihl: usize,
+    /// More Fragments flag.
+    mf: bool,
+    /// Fragment offset in bytes.
+    frag_offset: u16,
+    /// Identification field.
+    id: u16,
+    /// Protocol number.
+    proto: u8,
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+}
+
+/// Key identifying one in-flight datagram: (src, dst, ip id, protocol).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReassemblyKey {
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    id: u16,
+    proto: u8,
+}
+
+/// Stored fragments of one datagram.
+struct FragmentSet {
+    /// Header bytes of the offset-0 fragment (used to rebuild the packet).
+    header: Option<Vec<u8>>,
+    /// Payload by byte offset.
+    parts: BTreeMap<u16, Vec<u8>>,
+    /// Highest payload byte covered by any fragment so far.
+    covered_end: usize,
+    /// Whether the last fragment (MF = 0) has been seen.
+    last_seen: bool,
+}
+
+/// Simple bounded IPv4 fragment reassembler.
+///
+/// Fragments are keyed by (src, dst, ip id, protocol) and stored by offset.
+/// When the final fragment (MF = 0) has been seen and all fragments from
+/// offset 0 up to its end are present, the datagram is rebuilt as a single
+/// unfragmented IPv4 packet (total length = header length + payload).
+/// Incomplete sets are evicted oldest-first once more than `MAX_REASSEMBLY_SLOTS` datagrams
+/// are in flight.
+struct Ipv4Reassembler {
+    entries: Vec<(ReassemblyKey, FragmentSet)>,
+}
+
+impl Ipv4Reassembler {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
         }
     }
+
+    /// Feeds one raw IP packet. Returns:
+    /// - `Some(packet)`: a complete datagram (reassembled or unfragmented
+    ///   passthrough) ready for the stack,
+    /// - `None`: an incomplete fragment; more fragments are expected.
+    fn push(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
+        let frag = match parse_ipv4_fragment(packet) {
+            Some(frag) => frag,
+            // Non-fragmented IPv4 and IPv6 pass through untouched.
+            None => return Some(packet.to_vec()),
+        };
+
+        let key = ReassemblyKey {
+            src: frag.src,
+            dst: frag.dst,
+            id: frag.id,
+            proto: frag.proto,
+        };
+
+        // Evict oldest sets when over capacity.
+        while self.entries.len() >= MAX_REASSEMBLY_SLOTS {
+            self.entries.remove(0);
+        }
+
+        let idx = match self.entries.iter().position(|(k, _)| *k == key) {
+            Some(idx) => idx,
+            None => {
+                self.entries.push((
+                    key,
+                    FragmentSet {
+                        header: None,
+                        parts: BTreeMap::new(),
+                        covered_end: 0,
+                        last_seen: false,
+                    },
+                ));
+                self.entries.len() - 1
+            }
+        };
+
+        let set = &mut self.entries[idx].1;
+        if frag.frag_offset == 0 {
+            set.header = Some(packet[..frag.ihl].to_vec());
+        }
+        set.parts
+            .insert(frag.frag_offset, packet[frag.ihl..].to_vec());
+        set.covered_end = set
+            .covered_end
+            .max(frag.frag_offset as usize + (packet.len() - frag.ihl));
+        set.last_seen |= !frag.mf;
+
+        let header = match (set.header.clone(), set.last_seen) {
+            (Some(header), true) => header,
+            // Offset-0 fragment or last fragment (MF = 0) not seen yet.
+            _ => return None,
+        };
+
+        // Concatenate payloads in offset order; gaps mean more fragments
+        // are still expected.
+        let payload_len = set.covered_end;
+        let mut payload = Vec::with_capacity(payload_len);
+        while payload.len() < payload_len {
+            let part = set.parts.get(&(payload.len() as u16))?;
+            payload.extend_from_slice(part);
+        }
+        payload.truncate(payload_len);
+
+        let total_len = header.len() + payload.len();
+        let mut out = header;
+        patch_ipv4_frag_fields(&mut out, total_len as u16, false, 0);
+        out.extend_from_slice(&payload);
+
+        self.entries.retain(|(k, _)| *k != key);
+        Some(out)
+    }
+}
+
+/// Fragments an IPv4 packet into MTU-sized pieces if it exceeds `mtu`.
+///
+/// Non-IPv4 packets and packets that already fit are returned as-is. Each
+/// fragment carries a copy of the original IPv4 header with updated total
+/// length, MF flag, fragment offset, and a recomputed header checksum.
+fn fragment_ipv4(packet: &[u8], mtu: u16) -> Vec<Vec<u8>> {
+    let mtu = mtu as usize;
+    if packet.len() <= mtu || packet.len() < 20 || packet[0] >> 4 != 4 {
+        return vec![packet.to_vec()];
+    }
+    let ihl = (packet[0] & 0x0F) as usize * 4;
+    if ihl < 20 || ihl >= packet.len() {
+        return vec![packet.to_vec()];
+    }
+
+    // Fragment payload size must be a multiple of 8 (fragment offsets are
+    // counted in 8-byte units) and leave room for the IPv4 header.
+    let frag_payload = ((mtu - ihl) / 8) * 8;
+    if frag_payload < 8 {
+        return vec![packet.to_vec()];
+    }
+
+    let payload = &packet[ihl..];
+    let mut fragments = Vec::new();
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let end = (offset + frag_payload).min(payload.len());
+        let mut fragment = packet[..ihl].to_vec();
+        fragment.extend_from_slice(&payload[offset..end]);
+        let mf = end < payload.len();
+        let frag_total_len = fragment.len() as u16;
+        patch_ipv4_frag_fields(
+            &mut fragment[..ihl],
+            frag_total_len,
+            mf,
+            (offset / 8) as u16,
+        );
+        fragments.push(fragment);
+        offset = end;
+    }
+    fragments
 }
 
 /// Main loop that accepts TCP connections from the TCP listener.
@@ -410,4 +661,179 @@ where
     }
     warn!("UDP transmit handler closed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a raw IPv4/UDP packet with the given id, MF flag, fragment
+    /// offset (in 8-byte units) and payload. Header checksum is computed.
+    fn build_ipv4_packet(id: u16, mf: bool, frag_offset_units: u16, payload: &[u8]) -> Vec<u8> {
+        let total = (20 + payload.len()) as u16;
+        let flags_off = ((if mf { 0x2000 } else { 0 }) | frag_offset_units) as u16;
+        let mut packet = vec![
+            0x45, // version 4, IHL 5
+            0x00, // DSCP/ECN
+        ];
+        packet.extend_from_slice(&total.to_be_bytes());
+        packet.extend_from_slice(&id.to_be_bytes());
+        packet.extend_from_slice(&flags_off.to_be_bytes());
+        packet.extend_from_slice(&[64, 17, 0, 0]); // TTL, UDP, checksum placeholder
+        packet.extend_from_slice(&[10, 0, 0, 1]); // src
+        packet.extend_from_slice(&[10, 0, 0, 2]); // dst
+        packet.extend_from_slice(payload);
+
+        let checksum = ipv4_checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        packet
+    }
+
+    /// Verifies the stored header checksum of a well-formed IPv4 packet:
+    /// the checksum field equals the checksum computed over the header with
+    /// the field zeroed.
+    fn assert_checksum_valid(packet: &[u8]) {
+        let stored = u16::from_be_bytes([packet[10], packet[11]]);
+        let mut header = packet[..20].to_vec();
+        header[10..12].copy_from_slice(&[0, 0]);
+        assert_eq!(ipv4_checksum(&header), stored, "checksum mismatch");
+    }
+
+    #[test]
+    fn reassembles_two_fragments() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        // First fragment: MF=1, offset 0, payload b"A" * 8.
+        let frag1 = build_ipv4_packet(1, true, 0, &[b'A'; 8]);
+        assert!(reassembler.push(&frag1).is_none());
+
+        // Second fragment: MF=0, offset 8 bytes (1 unit), payload b"B" * 8.
+        let frag2 = build_ipv4_packet(1, false, 1, &[b'B'; 8]);
+        let out = reassembler.push(&frag2).expect("datagram should complete");
+
+        // Rebuilt header: total length 20 + 16, MF=0, frag offset 0.
+        assert_eq!(u16::from_be_bytes([out[2], out[3]]), 36);
+        assert_eq!(out[6] & 0x20, 0);
+        assert_eq!(out[6..8], [0, 0]);
+        assert_eq!(&out[20..], b"AAAAAAAABBBBBBBB");
+        assert_checksum_valid(&out);
+
+        // Slot was removed after completion.
+        assert!(reassembler.entries.is_empty());
+    }
+
+    #[test]
+    fn reassembly_waits_for_missing_middle_fragment() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        let frag1 = build_ipv4_packet(7, true, 0, &[b'A'; 8]);
+        let frag3 = build_ipv4_packet(7, false, 2, &[b'C'; 8]); // offset 16, gap at 8
+        assert!(reassembler.push(&frag1).is_none());
+        assert!(reassembler.push(&frag3).is_none());
+
+        // Filling the gap completes the datagram.
+        let frag2 = build_ipv4_packet(7, true, 1, &[b'B'; 8]);
+        let out = reassembler.push(&frag2).expect("datagram should complete");
+        assert_eq!(&out[20..], b"AAAAAAAABBBBBBBBCCCCCCCC");
+    }
+
+    #[test]
+    fn non_fragmented_packets_pass_through() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        let v4 = build_ipv4_packet(9, false, 0, &[b'X'; 40]);
+        assert_eq!(reassembler.push(&v4).unwrap(), v4);
+
+        // IPv6 packet passes through untouched.
+        let mut v6 = vec![0x60, 0, 0, 0];
+        v6.extend_from_slice(&[b'Y'; 20]);
+        assert_eq!(reassembler.push(&v6).unwrap(), v6);
+
+        assert!(reassembler.entries.is_empty());
+    }
+
+    #[test]
+    fn fragments_oversized_packet() {
+        let payload: Vec<u8> = (0..100u8).collect();
+        let packet = build_ipv4_packet(3, false, 0, &payload);
+        assert_eq!(packet.len(), 120);
+
+        let fragments = fragment_ipv4(&packet, 60);
+        assert_eq!(fragments.len(), 3);
+
+        // Each piece fits the MTU.
+        for fragment in &fragments {
+            assert!(fragment.len() <= 60);
+            assert_checksum_valid(fragment);
+        }
+
+        // Sizes: 40 + 40 + 20 payload bytes (fragment payload multiple of 8).
+        assert_eq!(fragments[0].len(), 20 + 40);
+        assert_eq!(fragments[1].len(), 20 + 40);
+        assert_eq!(fragments[2].len(), 20 + 20);
+
+        // MF flags and fragment offsets.
+        assert_eq!(fragments[0][6] & 0x20, 0x20);
+        assert_eq!(fragments[0][6..8], [0x20, 0x00]);
+        assert_eq!(fragments[1][6] & 0x20, 0x20);
+        assert_eq!(fragments[1][6..8], [0x20, 0x05]); // offset 40 = 5 units
+        assert_eq!(fragments[2][6] & 0x20, 0);
+        assert_eq!(fragments[2][6..8], [0x00, 0x0A]); // offset 80 = 10 units
+
+        // Total length fields.
+        assert_eq!(u16::from_be_bytes([fragments[0][2], fragments[0][3]]), 60);
+        assert_eq!(u16::from_be_bytes([fragments[1][2], fragments[1][3]]), 60);
+        assert_eq!(u16::from_be_bytes([fragments[2][2], fragments[2][3]]), 40);
+
+        // Payload reconstructs the original.
+        let mut rebuilt = Vec::new();
+        for fragment in &fragments {
+            rebuilt.extend_from_slice(&fragment[20..]);
+        }
+        assert_eq!(rebuilt, payload);
+
+        // Fragmented pieces reassemble back into the original datagram.
+        let mut reassembler = Ipv4Reassembler::new();
+        let mut result = None;
+        for fragment in &fragments {
+            if let Some(out) = reassembler.push(fragment) {
+                result = Some(out);
+            }
+        }
+        assert_eq!(result.unwrap(), packet);
+    }
+
+    #[test]
+    fn small_packet_is_not_fragmented() {
+        let packet = build_ipv4_packet(4, false, 0, &[b'Z'; 10]);
+        let fragments = fragment_ipv4(&packet, 1500);
+        assert_eq!(fragments, vec![packet]);
+    }
+
+    #[test]
+    fn reassembler_evicts_oldest_slots() {
+        let mut reassembler = Ipv4Reassembler::new();
+        // Fill beyond capacity with incomplete datagrams (first fragment only).
+        for id in 0..(MAX_REASSEMBLY_SLOTS as u16 + 5) {
+            let frag = build_ipv4_packet(id, true, 0, &[b'Q'; 8]);
+            assert!(reassembler.push(&frag).is_none());
+        }
+        assert!(reassembler.entries.len() <= MAX_REASSEMBLY_SLOTS);
+        // The oldest datagrams were evicted, so completing one of them now
+        // just starts a fresh set (still functional, no panic).
+        let frag = build_ipv4_packet(0, false, 1, &[b'R'; 8]);
+        let _ = reassembler.push(&frag);
+    }
+
+    #[test]
+    fn reassembles_fragments_arriving_out_of_order() {
+        let mut reassembler = Ipv4Reassembler::new();
+
+        // Send the last fragment first, then the first.
+        let frag1 = build_ipv4_packet(11, true, 0, &[b'A'; 8]);
+        let frag2 = build_ipv4_packet(11, false, 1, &[b'B'; 8]);
+        assert!(reassembler.push(&frag2).is_none());
+        let out = reassembler.push(&frag1).expect("datagram should complete");
+        assert_eq!(&out[20..], b"AAAAAAAABBBBBBBB");
+    }
 }

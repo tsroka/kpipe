@@ -287,11 +287,31 @@ impl Drop for ActiveConnection {
             .active_connections
             .fetch_sub(1, Ordering::Relaxed);
 
-        // Notify actor to update last_activity timestamp
-        let _ = self.sender.try_send(VipMessage::ConnectionClosed {
-            vip: self.vip,
-            conn_id: self.conn_id.clone(),
-        });
+        // Notify actor to update last_activity timestamp.
+        // try_send fails when the channel is full (backpressure) or the actor
+        // is gone. Losing the event here is not acceptable: a stale entry in
+        // `active_connections` makes cleanup_stale_entries skip the VIP
+        // forever. On failure, retry via a spawned task so the event is never
+        // dropped while the actor is alive.
+        if self
+            .sender
+            .try_send(VipMessage::ConnectionClosed {
+                vip: self.vip,
+                conn_id: self.conn_id.clone(),
+            })
+            .is_err()
+        {
+            let sender = self.sender.clone();
+            let vip = self.vip;
+            let conn_id = self.conn_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = sender
+                        .send(VipMessage::ConnectionClosed { vip, conn_id })
+                        .await;
+                });
+            }
+        }
 
         debug!("ActiveConnection dropped for VIP {}", self.vip);
     }
@@ -392,8 +412,8 @@ struct VipManagerActor {
     /// Reverse lookup: target -> VIP.
     target_to_vip: HashMap<TargetId, Ipv4Addr>,
 
-    /// Recycled VIPs available for reuse.
-    free_vips: Vec<Ipv4Addr>,
+    /// Recycled VIPs available for reuse, with the time they were recycled.
+    free_vips: Vec<(Ipv4Addr, Instant)>,
 
     /// Min-heap for stale entry cleanup (oldest first).
     stale_heap: BinaryHeap<HeapEntry>,
@@ -412,6 +432,9 @@ struct VipManagerActor {
 
     /// Cleanup check interval.
     cleanup_interval: Duration,
+
+    /// How long a recycled VIP stays out of the reusable pool.
+    recycle_quarantine: Duration,
 }
 
 impl VipManagerActor {
@@ -566,18 +589,35 @@ impl VipManagerActor {
     }
 
     fn allocate_next_vip(&mut self) -> Result<Ipv4Addr> {
-        // Try to reuse a recycled VIP first
-        if let Some(vip) = self.free_vips.pop() {
+        // Try to reuse a recycled VIP that has passed its quarantine period.
+        // The quarantine gives DNS caches and ARP entries time to expire, so
+        // stale traffic for the old target is not routed to the new target.
+        let now = Instant::now();
+        let mut reused = None;
+        let mut still_quarantined = Vec::new();
+        std::mem::swap(&mut self.free_vips, &mut still_quarantined);
+        let mut keep = Vec::new();
+        for entry in still_quarantined {
+            match reused {
+                None if now.duration_since(entry.1) >= self.recycle_quarantine => {
+                    reused = Some(entry.0)
+                }
+                _ => keep.push(entry),
+            }
+        }
+        self.free_vips = keep;
+        if let Some(vip) = reused {
             debug!("Recycling VIP {}", vip);
             return Ok(vip);
         }
 
-        // Allocate new
-        if self.next_offset >= self.max_ips {
+        // Allocate new (checked arithmetic: base + offset must not wrap u32)
+        let base_u32 = u32::from(self.base_ip);
+        if self.next_offset >= self.max_ips || base_u32.checked_add(self.next_offset).is_none() {
             return Err(anyhow!("VIP pool exhausted"));
         }
 
-        let vip = Ipv4Addr::from(u32::from(self.base_ip) + self.next_offset);
+        let vip = Ipv4Addr::from(base_u32 + self.next_offset);
         self.next_offset += 1;
 
         Ok(vip)
@@ -743,8 +783,8 @@ impl VipManagerActor {
             self.vip_entries.remove(&vip);
             self.target_to_vip.remove(&target);
 
-            // Recycle the VIP
-            self.free_vips.push(vip);
+            // Recycle the VIP (subject to the quarantine period before reuse)
+            self.free_vips.push((vip, now));
 
             // Broadcast the removal
             let _ = self.update_tx.send(VipUpdate::VipRemoved {
@@ -777,6 +817,10 @@ pub struct VipManagerConfig {
     pub stale_timeout: Duration,
     /// How often to check for stale entries.
     pub cleanup_interval: Duration,
+    /// Minimum time a recycled VIP stays out of the reusable pool.
+    /// Gives DNS caches and ARP entries time to expire so stale traffic
+    /// for the old target is not routed to a new target reusing the VIP.
+    pub recycle_quarantine: Duration,
 }
 
 impl Default for VipManagerConfig {
@@ -785,6 +829,7 @@ impl Default for VipManagerConfig {
             base_ip: Ipv4Addr::new(198, 18, 0, 0),
             stale_timeout: Duration::from_secs(600), // 10 minutes
             cleanup_interval: Duration::from_secs(60), // 1 minute
+            recycle_quarantine: Duration::from_secs(60), // 1 minute
         }
     }
 }
@@ -837,6 +882,7 @@ impl VipManager {
             update_tx: update_tx.clone(),
             stale_timeout: config.stale_timeout,
             cleanup_interval: config.cleanup_interval,
+            recycle_quarantine: config.recycle_quarantine,
         };
 
         info!(
@@ -948,7 +994,11 @@ impl VipManager {
     pub fn is_vip(&self, ip: Ipv4Addr) -> bool {
         let base_u32 = u32::from(self.base_ip);
         let ip_u32 = u32::from(ip);
-        ip_u32 >= base_u32 && ip_u32 < base_u32 + self.max_ips
+        match base_u32.checked_add(self.max_ips) {
+            Some(end) => ip_u32 >= base_u32 && ip_u32 < end,
+            // Base is near u32::MAX: every address from base upward is in range.
+            None => ip_u32 >= base_u32,
+        }
     }
 
     /// Returns all currently allocated VIP mappings for services.
@@ -1140,6 +1190,12 @@ mod tests {
         assert!(manager.is_vip(Ipv4Addr::new(198, 18, 255, 253)));
         assert!(!manager.is_vip(Ipv4Addr::new(198, 19, 0, 0)));
         assert!(!manager.is_vip(Ipv4Addr::new(192, 168, 1, 1)));
+
+        // Base near u32::MAX must not overflow the range check
+        let high_manager = VipManager::new(Ipv4Addr::new(255, 255, 255, 0));
+        assert!(high_manager.is_vip(Ipv4Addr::new(255, 255, 255, 0)));
+        assert!(high_manager.is_vip(Ipv4Addr::new(255, 255, 255, 255)));
+        assert!(!high_manager.is_vip(Ipv4Addr::new(255, 255, 254, 255)));
     }
 
     #[tokio::test]
@@ -1212,6 +1268,7 @@ mod tests {
             base_ip: Ipv4Addr::new(198, 18, 0, 0),
             stale_timeout: Duration::from_millis(50),
             cleanup_interval: Duration::from_millis(25),
+            recycle_quarantine: Duration::from_secs(0), // immediate reuse for testing
         });
 
         let svc1 = ServiceId::new("svc1", "default");

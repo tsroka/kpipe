@@ -4,7 +4,7 @@
 //! 1. Detecting the system's DNS server
 //! 2. Routing DNS server traffic through the TUN device (TunRoute mode)
 //!
-//! For macOS Forward mode, see the `dns_forward_macos` module.
+//! For Forward mode, see the `forward_macos` (macOS) and `forward_linux` (systemd-resolved) modules.
 
 use anyhow::{anyhow, Context, Result};
 use clap::ValueEnum;
@@ -23,8 +23,8 @@ pub enum DnsMode {
     /// Works on all platforms.
     #[default]
     TunRoute,
-    /// Change system DNS settings to point to our DNS server (macOS only).
-    /// This modifies the system's DNS configuration via SCDynamicStore.
+    /// Change system DNS settings to point to our DNS server (macOS and Linux).
+    /// On macOS this uses SCDynamicStore, on Linux systemd-resolved's D-Bus API.
     Forward,
 }
 
@@ -60,17 +60,23 @@ pub struct SystemDnsInfo {
     /// The network interface name to bind to when forwarding DNS.
     /// This ensures forwarded queries bypass the TUN.
     pub bind_interface: String,
+    /// System search domains (resolv.conf `search`/`domain` lines, or
+    /// scutil search domains on macOS). Used by the upstream resolver so
+    /// short names get the same suffix expansion as system resolution.
+    pub search_domains: Vec<String>,
 }
 
 impl SystemDnsInfo {
-    pub fn detect() -> Result<Self> {
+    pub async fn detect() -> Result<Self> {
         // Detect system DNS and interface for upstream forwarding
-        let system_dns = detect_system_dns()?;
+        let system_dns = detect_system_dns().await?;
 
         let bind_interface = detect_default_interface_name()?;
+        let search_domains = detect_search_domains();
         Ok(Self {
             ip: system_dns,
             bind_interface,
+            search_domains,
         })
     }
 }
@@ -82,7 +88,8 @@ impl Display for SystemDnsInfo {
 }
 /// Manages DNS interception lifecycle.
 pub struct DnsInterceptor {
-    original_route: Option<String>,
+    /// The host route we added (DNS server IP) so it can be removed on cleanup.
+    dns_route: Option<String>,
     tun_device_name: String,
 }
 
@@ -92,7 +99,7 @@ impl DnsInterceptor {
     /// Detects the system DNS server and the interface to bind to for forwarding.
     pub fn new(tun_device_name: String) -> Self {
         Self {
-            original_route: None,
+            dns_route: None,
             tun_device_name,
         }
     }
@@ -144,13 +151,14 @@ impl DnsInterceptor {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("File exists") {
+            // `route add` reports "RTENTRY exists" when the route is already there
+            if !stderr.contains("RTENTRY exists") {
                 warn!("Route command warning: {}", stderr);
             }
         }
 
         debug!("Added route for {} via {}", dns_ip, self.tun_device_name);
-        self.original_route = Some(dns_ip);
+        self.dns_route = Some(dns_ip);
         Ok(())
     }
 
@@ -171,29 +179,29 @@ impl DnsInterceptor {
         }
 
         debug!("Added route for {} via {}", dns_ip, self.tun_device_name);
-        self.original_route = Some(dns_ip);
+        self.dns_route = Some(dns_ip);
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     fn remove_dns_route(&mut self) -> Result<()> {
-        if let Some(ref dns_ip) = self.original_route {
+        if let Some(ref dns_ip) = self.dns_route {
             let _ = Command::new("route")
                 .args(["-n", "delete", "-host", dns_ip])
                 .output();
             debug!("Removed route for {}", dns_ip);
         }
-        self.original_route = None;
+        self.dns_route = None;
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     fn remove_dns_route(&mut self) -> Result<()> {
-        if let Some(ref dns_ip) = self.original_route {
+        if let Some(ref dns_ip) = self.dns_route {
             let _ = Command::new("ip").args(["route", "del", dns_ip]).output();
             debug!("Removed route for {}", dns_ip);
         }
-        self.original_route = None;
+        self.dns_route = None;
         Ok(())
     }
 }
@@ -208,7 +216,7 @@ impl Drop for DnsInterceptor {
 
 /// Detects the system's primary DNS server.
 #[cfg(target_os = "macos")]
-pub fn detect_system_dns() -> Result<Ipv4Addr> {
+pub async fn detect_system_dns() -> Result<Ipv4Addr> {
     // On macOS, use scutil --dns to get DNS configuration
     let output = Command::new("scutil")
         .args(["--dns"])
@@ -238,8 +246,18 @@ pub fn detect_system_dns() -> Result<Ipv4Addr> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn detect_system_dns() -> Result<Ipv4Addr> {
-    detect_dns_from_resolv_conf()
+pub async fn detect_system_dns() -> Result<Ipv4Addr> {
+    if let Ok(ip) = detect_dns_from_resolv_conf() {
+        return Ok(ip);
+    }
+    // /etc/resolv.conf may only reference the systemd-resolved stub address
+    // (127.0.0.53), which is skipped as loopback. Fall back to querying
+    // systemd-resolved over D-Bus for the real upstream DNS server.
+    warn!(
+        "/etc/resolv.conf has no usable DNS server (only stub entries like 127.0.0.53 found?), \
+         falling back to systemd-resolved via D-Bus"
+    );
+    crate::dns::forward_linux::detect_upstream_dns().await
 }
 
 /// Parses /etc/resolv.conf to find DNS servers.
@@ -252,7 +270,8 @@ fn detect_dns_from_resolv_conf() -> Result<Ipv4Addr> {
         if line.starts_with("nameserver") {
             if let Some(ip_str) = line.split_whitespace().nth(1) {
                 if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
-                    if !ip.is_loopback() {
+                    // Skip localhost and link-local
+                    if !ip.is_loopback() && !ip.is_link_local() {
                         return Ok(ip);
                     }
                 }
@@ -261,6 +280,60 @@ fn detect_dns_from_resolv_conf() -> Result<Ipv4Addr> {
     }
 
     Err(anyhow!("No DNS server found in /etc/resolv.conf"))
+}
+
+/// Detects system search domains.
+#[cfg(target_os = "macos")]
+fn detect_search_domains() -> Vec<String> {
+    // On macOS, scutil --dns reports per-resolver "search domain[n]" entries.
+    if let Ok(output) = Command::new("scutil").args(["--dns"]).output() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut domains = Vec::new();
+        for line in stdout.lines() {
+            let line = line.trim();
+            if line.starts_with("search domain") {
+                if let Some(value) = line.split(':').nth(1) {
+                    let value = value.trim();
+                    if !value.is_empty() && !domains.iter().any(|d| d == value) {
+                        domains.push(value.to_string());
+                    }
+                }
+            }
+        }
+        if !domains.is_empty() {
+            return domains;
+        }
+    }
+    detect_search_domains_from_resolv_conf()
+}
+
+/// Detects system search domains from /etc/resolv.conf.
+#[cfg(target_os = "linux")]
+fn detect_search_domains() -> Vec<String> {
+    detect_search_domains_from_resolv_conf()
+}
+
+/// Parses `search` and `domain` lines from /etc/resolv.conf.
+fn detect_search_domains_from_resolv_conf() -> Vec<String> {
+    let content = match std::fs::read_to_string("/etc/resolv.conf") {
+        Ok(content) => content,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut domains = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        for prefix in ["search ", "domain "] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                for domain in rest.split_whitespace() {
+                    if !domains.iter().any(|d| d == domain) {
+                        domains.push(domain.to_string());
+                    }
+                }
+            }
+        }
+    }
+    domains
 }
 
 /// Detects the name of the default network interface.

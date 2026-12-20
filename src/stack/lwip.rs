@@ -108,7 +108,10 @@ impl StackBackend for LwipBackend {
 
 impl NetworkStack {
     /// Creates a new network stack using the given TUN device (lwIP backend).
-    pub async fn new(device: AsyncDevice) -> Result<Self> {
-        Self::create::<LwipBackend>(device).await
+    ///
+    /// `tun_mtu` is the TUN device MTU used for IPv4 fragmentation of
+    /// oversized stack->TUN packets.
+    pub async fn new(device: AsyncDevice, tun_mtu: u16) -> Result<Self> {
+        Self::create::<LwipBackend>(device, tun_mtu).await
     }
 }

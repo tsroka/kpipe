@@ -1,8 +1,8 @@
 //! Network stack module with pluggable implementations.
 //!
 //! This module provides a userspace TCP/IP stack that can use different backends:
-//! - `stack-lwip` (default): Uses the lwIP stack
-//! - `stack-smoltcp`: Uses the smoltcp stack via netstack-smoltcp
+//! - `stack-smoltcp` (default): Uses the smoltcp stack via netstack-smoltcp
+//! - `stack-lwip`: Uses the lwIP stack
 
 #[cfg(all(feature = "stack-lwip", feature = "stack-smoltcp"))]
 compile_error!("Features 'stack-lwip' and 'stack-smoltcp' cannot be enabled simultaneously.");

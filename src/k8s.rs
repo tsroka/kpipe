@@ -11,14 +11,17 @@ use dashmap::DashMap;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::{Endpoints, Namespace, Pod, Service};
 use kube::{
-    api::{Api, ListParams},
+    api::{Api, ListParams, Portforwarder},
     Client, Config,
 };
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::{debug, info, warn};
 
 use crate::vip::ServiceId;
@@ -47,11 +50,83 @@ impl Display for PodEndpoint {
         write!(f, "{}.{} -> {}", self.name, self.namespace, self.ip)
     }
 }
+/// How long a cached service's endpoints are considered fresh before a refetch.
+const ENDPOINT_CACHE_TTL: Duration = Duration::from_secs(15);
+/// How long a cached pod listing is considered fresh before a refetch.
+const POD_LIST_TTL: Duration = Duration::from_secs(5);
+/// Maximum number of round-robin index entries before we prune stale keys.
+const MAX_RR_INDEX_ENTRIES: usize = 10_000;
+
+/// A port-forward stream bound to the lifecycle of kube's driver task.
+///
+/// kube's `Portforwarder` only tears down the WebSocket to the API server
+/// when its background task finishes, which requires the server to answer
+/// the WebSocket close frame. If the server never answers (or stops
+/// responding), the driver task — and with it the WebSocket, the TCP
+/// socket, and the API-server-side tunnel — hangs around forever.
+///
+/// This wrapper aborts the driver task as soon as the stream is dropped,
+/// guaranteeing the tunnel is torn down regardless of server behavior.
+pub struct PortForwardStream<S> {
+    stream: S,
+    pf: Portforwarder,
+}
+
+impl<S> AsyncRead for PortForwardStream<S>
+where
+    S: AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S> AsyncWrite for PortForwardStream<S>
+where
+    S: AsyncWrite + Unpin,
+{
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
+impl<S> Drop for PortForwardStream<S> {
+    fn drop(&mut self) {
+        // Aborting the driver task drops the WebSocket, which closes the
+        // underlying TCP connection and releases the API-server-side tunnel.
+        self.pf.abort();
+    }
+}
+
 /// Kubernetes client wrapper with service discovery capabilities.
 pub struct K8sClient {
     client: Client,
-    /// Cache of service to pod endpoints.
-    endpoint_cache: DashMap<ServiceKey, Vec<PodEndpoint>>,
+    /// Cache of service to pod endpoints, with a fetch timestamp for TTL expiry.
+    endpoint_cache: DashMap<ServiceKey, (Instant, Vec<PodEndpoint>)>,
+    /// Cache of pod listings per namespace, with a fetch timestamp for TTL expiry.
+    pod_cache: DashMap<String, (Instant, Arc<Vec<Pod>>)>,
     /// Round-robin index for load balancing.
     rr_index: DashMap<ServiceKey, AtomicUsize>,
 }
@@ -94,6 +169,7 @@ impl K8sClient {
         Ok(Self {
             client,
             endpoint_cache: DashMap::new(),
+            pod_cache: DashMap::new(),
             rr_index: DashMap::new(),
         })
     }
@@ -110,7 +186,9 @@ impl K8sClient {
             ))?;
 
             for svc in list {
-                let name = svc.metadata.name.unwrap_or_default();
+                let Some(name) = svc.metadata.name else {
+                    continue;
+                };
                 let ports: Vec<u16> = svc
                     .spec
                     .as_ref()
@@ -137,9 +215,10 @@ impl K8sClient {
             namespace: service.namespace.clone(),
         };
 
-        // Check cache first (lock-free read)
-        if let Some(endpoints) = self.endpoint_cache.get(&key) {
-            if !endpoints.is_empty() {
+        // Check cache first (lock-free read); only use it if still fresh.
+        if let Some(entry) = self.endpoint_cache.get(&key) {
+            let (fetched, endpoints) = entry.value();
+            if !endpoints.is_empty() && fetched.elapsed() < ENDPOINT_CACHE_TTL {
                 return Ok(endpoints.clone());
             }
         }
@@ -192,7 +271,8 @@ impl K8sClient {
         }
 
         // Update cache (DashMap handles concurrent access)
-        self.endpoint_cache.insert(key, endpoints.clone());
+        self.endpoint_cache
+            .insert(key, (Instant::now(), endpoints.clone()));
 
         info!(
             "Found {} endpoints for {}/{}",
@@ -257,14 +337,13 @@ impl K8sClient {
             .take_stream(port)
             .ok_or_else(|| anyhow!("Failed to get port-forward stream"))?;
 
-        // Spawn a task to handle the port-forward lifecycle
-        tokio::spawn(async move {
-            if let Err(e) = pf.join().await {
-                debug!("Port-forward ended: {}", e);
-            }
-        });
-
-        Ok(stream)
+        // Bind the port-forward lifecycle to the returned stream: dropping
+        // the stream aborts kube's driver task, tearing down the WebSocket
+        // and the API-server-side tunnel. A detached `join()` task is not
+        // sufficient, because kube's driver can hang forever waiting for
+        // the server's close-frame response, leaking the task, the socket
+        // and the tunnel on every connection.
+        Ok(PortForwardStream { stream, pf })
     }
 
     /// Finds a pod by its IP address.
@@ -382,18 +461,13 @@ impl K8sClient {
 
             if pod_hostname == Some(hostname) && pod_subdomain == Some(subdomain) {
                 let name = pod.metadata.name.unwrap_or_default();
-                let ip = pod
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.pod_ip.clone())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "Pod with hostname {}.{} in {} has no IP",
-                            hostname,
-                            subdomain,
-                            namespace
-                        )
-                    })?;
+                let Some(ip) = pod.status.as_ref().and_then(|s| s.pod_ip.clone()) else {
+                    debug!(
+                        "Pod {} with hostname {}.{} in {} has no IP, trying name fallback",
+                        name, hostname, subdomain, namespace
+                    );
+                    continue;
+                };
 
                 debug!(
                     "Found pod {} with hostname {}.{} in namespace {}",
@@ -426,6 +500,8 @@ pub struct ServiceInfo {
 pub struct NamespaceWatcher {
     client: Client,
     namespaces: NamespaceSet,
+    /// Source of truth for mutations; the ArcSwap snapshot is only published here.
+    lock: Arc<Mutex<HashSet<String>>>,
 }
 
 impl NamespaceWatcher {
@@ -434,6 +510,7 @@ impl NamespaceWatcher {
         Self {
             client,
             namespaces: new_namespace_set(),
+            lock: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -451,6 +528,7 @@ impl NamespaceWatcher {
         let watcher_stream = watcher(api, watcher::Config::default());
 
         let namespaces = Arc::clone(&self.namespaces);
+        let lock = Arc::clone(&self.lock);
 
         tokio::spawn(async move {
             let mut stream = watcher_stream.boxed();
@@ -458,24 +536,33 @@ impl NamespaceWatcher {
                 match event {
                     Ok(watcher::Event::Apply(ns)) => {
                         if let Some(name) = ns.metadata.name {
-                            // Clone current set, add new namespace, swap atomically
-                            let current = namespaces.load();
-                            if !current.contains(&name) {
-                                let mut new_set = (**current).clone();
-                                new_set.insert(name.clone());
-                                namespaces.store(Arc::new(new_set));
+                            // Mutate under the mutex, then publish a fresh snapshot
+                            let mut guard = lock.lock().unwrap();
+                            let mut changed = false;
+                            if !guard.contains(&name) {
+                                guard.insert(name.clone());
+                                changed = true;
+                            }
+                            let snapshot = guard.clone();
+                            drop(guard);
+                            if changed {
+                                namespaces.store(Arc::new(snapshot));
                                 debug!("Namespace added: {}", name);
                             }
                         }
                     }
                     Ok(watcher::Event::Delete(ns)) => {
                         if let Some(name) = ns.metadata.name {
-                            // Clone current set, remove namespace, swap atomically
-                            let current = namespaces.load();
-                            if current.contains(&name) {
-                                let mut new_set = (**current).clone();
-                                new_set.remove(&name);
-                                namespaces.store(Arc::new(new_set));
+                            let mut guard = lock.lock().unwrap();
+                            let mut changed = false;
+                            if guard.contains(&name) {
+                                guard.remove(&name);
+                                changed = true;
+                            }
+                            let snapshot = guard.clone();
+                            drop(guard);
+                            if changed {
+                                namespaces.store(Arc::new(snapshot));
                                 debug!("Namespace deleted: {}", name);
                             }
                         }
@@ -485,11 +572,13 @@ impl NamespaceWatcher {
                     }
                     Ok(watcher::Event::InitApply(ns)) => {
                         if let Some(name) = ns.metadata.name {
-                            // Clone current set, add namespace, swap atomically
-                            let current = namespaces.load();
-                            let mut new_set = (**current).clone();
-                            new_set.insert(name);
-                            namespaces.store(Arc::new(new_set));
+                            let mut guard = lock.lock().unwrap();
+                            let changed = guard.insert(name);
+                            let snapshot = guard.clone();
+                            drop(guard);
+                            if changed {
+                                namespaces.store(Arc::new(snapshot));
+                            }
                         }
                     }
                     Ok(watcher::Event::InitDone) => {

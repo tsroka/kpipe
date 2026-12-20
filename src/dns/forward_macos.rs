@@ -11,7 +11,7 @@
 //! This is inspired by the Mullvad VPN implementation:
 //! https://github.com/mullvad/mullvadvpn-app/blob/main/talpid-dns/src/macos.rs
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use system_configuration::core_foundation::array::CFArray;
 use system_configuration::core_foundation::base::{TCFType, ToVoid};
-use system_configuration::core_foundation::dictionary::CFMutableDictionary;
+use system_configuration::core_foundation::dictionary::{CFDictionary, CFMutableDictionary};
 use system_configuration::core_foundation::number::CFNumber;
 use system_configuration::core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use system_configuration::core_foundation::string::CFString;
@@ -36,8 +36,12 @@ use tracing::{debug, info, warn};
 /// Standard DNS port.
 const DNS_PORT: u16 = 53;
 
-/// Path for persisting DNS backup to survive crashes.
-const DNS_BACKUP_PATH: &str = "/tmp/kpipe-dns-backup.json";
+/// Path for persisting the DNS backup to survive crashes.
+/// The file name includes the UID so concurrent instances don't collide.
+fn backup_path() -> std::path::PathBuf {
+    let uid = unsafe { libc::getuid() };
+    std::env::temp_dir().join(format!("kpipe-dns-backup-{uid}.json"))
+}
 
 /// Pattern to match all DNS state entries.
 const STATE_PATH_PATTERN: &str = "State:/Network/Service/.*/DNS";
@@ -71,25 +75,11 @@ impl DnsSettings {
         let path_cf = CFString::new(path);
         let dict = store.get(path_cf)?;
 
-        // Try to get server addresses using a simpler approach
-        // Access the property list value and try to extract server addresses
-        let server_addresses: Vec<String> = if let Some(plist) =
-            dict.downcast_into::<system_configuration::core_foundation::dictionary::CFDictionary>()
-        {
-            let key = unsafe { CFString::wrap_under_get_rule(kSCPropNetDNSServerAddresses) };
-            if let Some(servers_ptr) = plist.find(key.to_void()) {
-                // The value should be a CFArray of CFStrings
-                let servers_cf = unsafe {
-                    system_configuration::core_foundation::array::CFArray::<CFString>::wrap_under_get_rule(
-                        *servers_ptr as *const _
-                    )
-                };
-                servers_cf.iter().map(|s| s.to_string()).collect()
-            } else {
-                Vec::new()
-            }
+        // Access the property list value and extract the server addresses and port
+        let (server_addresses, port) = if let Some(plist) = dict.downcast_into::<CFDictionary>() {
+            Self::read_plist_entries(&plist)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
 
         if server_addresses.is_empty() {
@@ -98,9 +88,37 @@ impl DnsSettings {
 
         Some(Self {
             server_addresses,
-            port: None, // Port parsing is complex, skip for now
+            port,
             service_path: path.to_string(),
         })
+    }
+
+    /// Reads the server addresses and (if set) the server port from a DNS
+    /// property list dictionary.
+    fn read_plist_entries(plist: &CFDictionary) -> (Vec<String>, Option<u16>) {
+        let server_addresses = {
+            let key = unsafe { CFString::wrap_under_get_rule(kSCPropNetDNSServerAddresses) };
+            match plist.find(key.to_void()) {
+                Some(servers_ptr) => {
+                    // The value should be a CFArray of CFStrings
+                    let servers_cf = unsafe {
+                        CFArray::<CFString>::wrap_under_get_rule(*servers_ptr as *const _)
+                    };
+                    servers_cf.iter().map(|s| s.to_string()).collect()
+                }
+                None => Vec::new(),
+            }
+        };
+
+        let port = {
+            let key = unsafe { CFString::wrap_under_get_rule(kSCPropNetDNSServerPort) };
+            match plist.find(key.to_void()) {
+                Some(port_ptr) => parse_port_value(*port_ptr),
+                None => None,
+            }
+        };
+
+        (server_addresses, port)
     }
 
     /// Saves these DNS settings to the dynamic store.
@@ -141,6 +159,27 @@ impl DnsSettings {
     }
 }
 
+/// Parses a DNS server port stored in a property list value.
+///
+/// The `ServerPort` value may be a single `CFNumber` or a `CFArray` of
+/// `CFNumber`s (one per server); for arrays the first entry is used.
+fn parse_port_value(raw: *const std::os::raw::c_void) -> Option<u16> {
+    unsafe {
+        let number = CFNumber::wrap_under_get_rule(raw as *const _);
+        if number.type_of() == CFNumber::type_id() {
+            return number.to_i32().and_then(|v| u16::try_from(v).ok());
+        }
+        let array = CFArray::<CFNumber>::wrap_under_get_rule(raw as *const _);
+        if array.type_of() != CFArray::<CFNumber>::type_id() {
+            return None;
+        }
+        array
+            .iter()
+            .next()
+            .and_then(|n| n.to_i32().and_then(|v| u16::try_from(v).ok()))
+    }
+}
+
 /// File-based DNS backup for crash recovery.
 #[derive(Serialize, Deserialize)]
 struct DnsBackupFile {
@@ -148,49 +187,54 @@ struct DnsBackupFile {
     backup: HashMap<String, Option<DnsSettings>>,
 }
 
-/// Saves the DNS backup to a file so it survives crashes.
+/// Saves the DNS backup to a file (atomically) so it survives crashes.
 fn save_backup_to_file(backup: &HashMap<String, Option<DnsSettings>>) -> Result<()> {
+    let path = backup_path();
     let backup_file = DnsBackupFile {
         created_at: chrono::Utc::now().to_rfc3339(),
         backup: backup.clone(),
     };
     let json = serde_json::to_string_pretty(&backup_file)?;
-    std::fs::write(DNS_BACKUP_PATH, json)?;
-    debug!("Saved DNS backup to {}", DNS_BACKUP_PATH);
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, json)
+        .with_context(|| format!("Failed to write DNS backup to {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, &path)
+        .with_context(|| format!("Failed to move DNS backup to {}", path.display()))?;
+    debug!("Saved DNS backup to {}", path.display());
     Ok(())
 }
 
 /// Loads the DNS backup from file, if it exists.
 fn load_backup_from_file() -> Result<Option<HashMap<String, Option<DnsSettings>>>> {
-    let path = std::path::Path::new(DNS_BACKUP_PATH);
-    if !path.exists() {
+    let path = backup_path();
+    if !path.is_file() {
         return Ok(None);
     }
-    let contents = std::fs::read_to_string(path)?;
+    let contents = std::fs::read_to_string(&path)?;
     let backup_file: DnsBackupFile = serde_json::from_str(&contents).map_err(|e| {
         warn!(
             "Corrupted DNS backup file at {}: {}. Deleting it.",
-            DNS_BACKUP_PATH, e
+            path.display(),
+            e
         );
-        delete_backup_file();
+        let _ = std::fs::remove_file(&path);
         anyhow!("corrupted DNS backup file: {}", e)
     })?;
     info!(
         "Loaded DNS backup from {} (created at {})",
-        DNS_BACKUP_PATH, backup_file.created_at
+        path.display(),
+        backup_file.created_at
     );
     Ok(Some(backup_file.backup))
 }
 
-/// Deletes the backup file, warning on failure.
+/// Deletes the backup file, tolerating a missing file.
 fn delete_backup_file() {
-    let path = std::path::Path::new(DNS_BACKUP_PATH);
-    if path.exists() {
-        if let Err(e) = std::fs::remove_file(path) {
-            warn!("Failed to delete DNS backup file {}: {}", DNS_BACKUP_PATH, e);
-        } else {
-            debug!("Deleted DNS backup file {}", DNS_BACKUP_PATH);
-        }
+    let path = backup_path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => debug!("Deleted DNS backup file {}", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("Failed to delete DNS backup file {}: {}", path.display(), e),
     }
 }
 
@@ -282,6 +326,9 @@ pub struct DnsForwarder {
     monitor_thread: Option<thread::JoinHandle<()>>,
     /// Flag to stop the monitor thread.
     should_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Set once the original settings were restored, so `Drop` does not
+    /// disable the forwarder a second time.
+    disabled: bool,
 }
 
 impl DnsForwarder {
@@ -299,6 +346,7 @@ impl DnsForwarder {
             state: Arc::new(Mutex::new(ForwarderState::new())),
             monitor_thread: None,
             should_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            disabled: false,
         }
     }
 
@@ -327,18 +375,12 @@ impl DnsForwarder {
         self.start_monitor()?;
 
         info!("DNS forward mode enabled");
+        // The cleanup task owns `self`; it disables the forwarder when
+        // shutting down, and `Drop` covers the case where the task is
+        // dropped before it runs.
         let handle: JoinHandle<Result<()>> = tokio::spawn(async move {
             shutdown_notify.notified().await;
-            self.disable()?;
-
-            // We can't easily stop a CFRunLoop from another thread, so we just
-            // signal it to stop and it will exit on the next iteration or timeout
-            if let Some(handle) = self.monitor_thread.take() {
-                // Give it a moment to stop, but don't block forever
-                let _ = handle.join();
-            }
-            debug!("Stopped DNS change monitor");
-            Ok(())
+            self.disable()
         });
         Ok(handle)
     }
@@ -354,6 +396,7 @@ impl DnsForwarder {
         let store = SCDynamicStoreBuilder::new("kpipe-dns-forwarder").build();
 
         self.restore_dns_settings(&store)?;
+        self.disabled = true;
 
         info!("DNS forward mode disabled, original settings restored");
         Ok(())
@@ -499,6 +542,9 @@ impl DnsForwarder {
 
 impl Drop for DnsForwarder {
     fn drop(&mut self) {
+        if self.disabled {
+            return;
+        }
         if let Err(e) = self.disable() {
             warn!("Failed to disable DNS forwarder on drop: {}", e);
         }

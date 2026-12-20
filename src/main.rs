@@ -82,7 +82,7 @@ struct Args {
     /// DNS interception mode:
     /// - disabled: No DNS interception
     /// - tun_route: Route DNS traffic through TUN device (works on all platforms)
-    /// - forward: Change system DNS settings to use our DNS server (macOS only)
+    /// - forward: Change system DNS settings to use our DNS server (macOS and Linux via systemd-resolved)
     #[arg(long, default_value = "tun_route", value_enum)]
     dns_mode: intercept::DnsMode,
 
@@ -130,6 +130,13 @@ async fn main() -> Result<()> {
             return Ok(());
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        dns::forward_linux::restore_dns_from_backup().await?;
+        if args.restore_dns {
+            return Ok(());
+        }
+    }
 
     let shutdown_notify = Arc::new(Notify::new());
 
@@ -165,6 +172,7 @@ async fn main() -> Result<()> {
         base_ip: args.vip_base,
         stale_timeout: Duration::from_secs(args.stale_vip_timeout),
         cleanup_interval: Duration::from_secs(60),
+        recycle_quarantine: Duration::from_secs(60),
     });
 
     // Initialize DNS handler with dynamic namespace set
@@ -233,17 +241,23 @@ async fn main() -> Result<()> {
             warn!("Failed to auto-restore DNS from backup: {}", e);
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Err(e) = dns::forward_linux::restore_dns_from_backup().await {
+            warn!("Failed to auto-restore DNS from backup: {}", e);
+        }
+    }
 
     // Set up DNS based on mode
-    let dns_interceptor: Option<DnsInterceptor> = None;
     let dns_resolver: Option<DnsResolver> = match args.dns_mode {
         DnsMode::Disabled => {
             info!("DNS interception is disabled");
             None
         }
         dns_mode => {
-            let dns_info =
-                SystemDnsInfo::detect().context("Failed to detect system dns configuration.")?;
+            let dns_info = SystemDnsInfo::detect()
+                .await
+                .context("Failed to detect system dns configuration.")?;
             info!("Enabled TUN DNS resolver, system configuration: {dns_info}.");
             let resolver = DnsResolver::new(
                 dns_info.clone(),
@@ -272,7 +286,21 @@ async fn main() -> Result<()> {
                         shutdown_notify.clone(),
                     )
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                DnsMode::Forward => {
+                    info!("Setting up DNS forwarding (forward mode)...");
+                    // TUN interface IP address (used for DNS server)
+                    let tun_ip =
+                        Ipv4Addr::new(args.vip_base.octets()[0], args.vip_base.octets()[1], 0, 1);
+
+                    dns::forward_linux::setup_dns_forward(
+                        tun_ip,
+                        tun_name.clone(),
+                        shutdown_notify.clone(),
+                    )
+                    .await
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 DnsMode::Forward => {
                     panic!("DNS forward mode is not supported on the current platform.")
                 }
@@ -285,7 +313,7 @@ async fn main() -> Result<()> {
 
     info!("Initializing userspace network stack...");
     // Initialize network stack with optional DNS resolver
-    let network_stack = NetworkStack::new(async_device)
+    let network_stack = NetworkStack::new(async_device, args.mtu)
         .await
         .context("Failed to initialize network stack")?;
 
@@ -295,11 +323,14 @@ async fn main() -> Result<()> {
     if args.http > 0 {
         let api_vip_manager = vip_manager.clone();
         let http_port = args.http;
-        tokio::spawn(async move {
-            if let Err(e) = api::start_server(http_port, api_vip_manager).await {
+        let api_shutdown = shutdown_notify.clone();
+        let api_handle = tokio::spawn(async move {
+            if let Err(e) = api::start_server(http_port, api_vip_manager, api_shutdown).await {
                 error!("API server error: {}", e);
             }
+            Ok(())
         });
+        components.push(api_handle);
     }
 
     info!("");
@@ -384,13 +415,6 @@ async fn main() -> Result<()> {
     info!("Shutting down...");
     let _res: Vec<_> = components.collect().await;
 
-    // Cleanup DNS interception
-    if let Some(mut interceptor) = dns_interceptor {
-        if let Err(e) = interceptor.disable() {
-            warn!("Failed to disable DNS interception: {}", e);
-        }
-    }
-
     info!("kpipe stopped");
     Ok(())
 }
@@ -414,8 +438,8 @@ fn setup_dns_tun_route(
 async fn dns_responder(
     udp_packet: UdpPacket,
     dns_resolver: &DnsResolver,
-    udp_tx: &mut Sender<UdpPacket>,
-) -> Result<()> {
+    udp_tx: Sender<UdpPacket>,
+) {
     let resp = match dns_resolver.resolve(&udp_packet.payload).await {
         Ok(response) => response.to_vec(),
         Err(e) => {
@@ -428,42 +452,44 @@ async fn dns_responder(
 
     match resp {
         Ok(payload) => {
-            udp_tx
+            if let Err(e) = udp_tx
                 .send(UdpPacket {
                     src_addr: udp_packet.dst_addr,
                     dst_addr: udp_packet.src_addr,
                     payload,
                 })
-                .await?;
-            Ok(())
+                .await
+            {
+                warn!("Failed to send DNS response: {}", e);
+            }
         }
         Err(e) => {
             warn!("Failed to serialize DNS response: {}", e);
-            Ok(())
         }
     }
 }
 
 async fn udp_loop(
     mut udp_rx: Receiver<UdpPacket>,
-    mut udp_tx: Sender<UdpPacket>,
+    udp_tx: Sender<UdpPacket>,
     dns_resolver: Option<DnsResolver>,
     shutdown: Arc<Notify>,
 ) {
+    let dns_resolver = dns_resolver.map(Arc::new);
     loop {
         tokio::select! {
-            // Handle new TCP connections
+            // Handle new UDP packets
             Some(udp_packet) = udp_rx.recv() => {
 
                 if udp_packet.dst_addr.port() == 53 {
-                    if let Some(ref dns_resolver) = dns_resolver {
-                     let res = dns_responder(udp_packet, dns_resolver, &mut udp_tx).await;
-                            if let Err(e) = res {
-                                error!("Failed to respond to DNS: {}", e);
-                                break;
-                            }
+                    if let Some(dns_resolver) = dns_resolver.clone() {
+                        // Spawn a task per DNS query so a slow upstream
+                        // lookup doesn't block the loop (head-of-line blocking).
+                        let udp_tx = udp_tx.clone();
+                        tokio::spawn(async move {
+                            dns_responder(udp_packet, &dns_resolver, udp_tx).await;
+                        });
                     }
-
                 }
             }
             _ = shutdown.notified() => {

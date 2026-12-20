@@ -28,11 +28,11 @@ where
     let conn_write = conn_read.clone();
 
     let client = InspectReader::new(client, move |data| {
-        conn_read.add_bytes_sent(data.len() as u64);
+        conn_read.add_bytes_received(data.len() as u64)
     });
 
     let mut client = InspectWriter::new(client, move |data| {
-        conn_write.add_bytes_received(data.len() as u64);
+        conn_write.add_bytes_sent(data.len() as u64)
     });
 
     tokio::io::copy_bidirectional(&mut client, &mut server).await
@@ -80,16 +80,15 @@ mod tests {
         let result = pipe(conn, client, server).await;
 
         let (bytes_from_client, bytes_from_server) = result.expect("pipe to succeed");
-        // copy_bidirectional returns (bytes read from first, bytes read from second)
-        // - bytes_from_client = 4 (the "hell" echo written by server_end)
-        // - bytes_from_server = 5 (the "hello" written by client_end)
+        // copy_bidirectional returns (bytes server->client, bytes client->server):
+        // - bytes_from_client = 4 (the "hell" echo written to client by server_end)
+        // - bytes_from_server = 5 (the "hello" read from client, written to server)
         assert_eq!(bytes_from_client, 4);
         assert_eq!(bytes_from_server, 5);
-        assert_eq!(stats.bytes_sent.load(Ordering::Relaxed), bytes_from_client);
-        assert_eq!(
-            stats.bytes_received.load(Ordering::Relaxed),
-            bytes_from_server
-        );
+        // Stats: "received" = client->server traffic (read from client),
+        // "sent" = server->client traffic (written to client)
+        assert_eq!(stats.bytes_sent.load(Ordering::Relaxed), 5);
+        assert_eq!(stats.bytes_received.load(Ordering::Relaxed), 4);
 
         // Wait for both tasks to complete
         server_task.await.unwrap();

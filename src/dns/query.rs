@@ -58,6 +58,11 @@ impl DnsQuery {
     }
 
     /// Builds a DNS response with all given IP addresses.
+    ///
+    /// Answers are matched per question: an A question receives only IPv4
+    /// addresses, an AAAA question only IPv6 addresses. Questions of other
+    /// types (or with no matching address) get an empty answer section with
+    /// NOERROR, which lets clients fall back to the other record type.
     pub fn build_response_with_ips(&self, ips: impl Iterator<Item = IpAddr>) -> Message {
         let mut response = Message::new();
 
@@ -73,36 +78,42 @@ impl DnsQuery {
             response.add_query(query.clone());
         }
 
-        // Find the query name for the answer records
-        let query_name = self
-            .message
-            .queries()
-            .iter()
-            .find(|q| q.query_type() == RecordType::A || q.query_type() == RecordType::AAAA)
-            .map(|q| q.name().clone());
+        let all_ips: Vec<IpAddr> = ips.collect();
+        let mut count = 0;
 
-        if let Some(name) = query_name {
-            let mut count = 0;
-            for ip in ips {
+        // Answer each A/AAAA question with the addresses matching its qtype
+        for query in self.message.queries() {
+            let qtype = query.query_type();
+            if qtype != RecordType::A && qtype != RecordType::AAAA {
+                continue;
+            }
+            for ip in &all_ips {
+                let matches_qtype = matches!(
+                    (qtype, ip),
+                    (RecordType::A, IpAddr::V4(_)) | (RecordType::AAAA, IpAddr::V6(_))
+                );
+                if !matches_qtype {
+                    continue;
+                }
                 let rdata = match ip {
-                    IpAddr::V4(v4) => RData::A(A(v4)),
-                    IpAddr::V6(v6) => RData::AAAA(AAAA(v6)),
+                    IpAddr::V4(v4) => RData::A(A(*v4)),
+                    IpAddr::V6(v6) => RData::AAAA(AAAA(*v6)),
                 };
-                let mut record = Record::from_rdata(name.clone(), 60, rdata);
+                let mut record = Record::from_rdata(query.name().clone(), 60, rdata);
                 record.set_dns_class(DNSClass::IN);
                 response.add_answer(record);
                 count += 1;
             }
-
-            debug!(
-                "Built DNS response for {} with {} address(es)",
-                self.questions()
-                    .first()
-                    .map(|q| q.name.as_str())
-                    .unwrap_or("?"),
-                count
-            );
         }
+
+        debug!(
+            "Built DNS response for {} with {} address(es)",
+            self.questions()
+                .first()
+                .map(|q| q.name.as_str())
+                .unwrap_or("?"),
+            count
+        );
 
         response
     }
@@ -197,17 +208,22 @@ impl DnsQuery {
     }
 }
 
-/// Builds a FORMERR (format error) response from raw DNS data.
-/// Extracts the transaction ID from the raw bytes to build a minimal error response.
-/// If the data is too short, uses transaction ID 0 as fallback (per standard practice
-/// of always responding rather than silently dropping).
-pub fn build_formerr_response(dns_data: &[u8]) -> Message {
-    // Extract transaction ID from first 2 bytes, or use 0 as fallback
-    let id = if dns_data.len() >= 2 {
+/// Extracts the transaction ID from the first two bytes of raw DNS data.
+/// Returns 0 for truncated/empty data (per standard practice of always
+/// responding rather than silently dropping).
+pub(crate) fn extract_transaction_id(dns_data: &[u8]) -> u16 {
+    if dns_data.len() >= 2 {
         u16::from_be_bytes([dns_data[0], dns_data[1]])
     } else {
-        0 // Fallback for truncated/empty queries
-    };
+        0
+    }
+}
+
+/// Builds a FORMERR (format error) response from raw DNS data.
+/// Uses the transaction ID extracted from the raw bytes; falls back to 0
+/// if the data is too short.
+pub fn build_formerr_response(dns_data: &[u8]) -> Message {
+    let id = extract_transaction_id(dns_data);
 
     let mut response = Message::new();
 
@@ -231,14 +247,10 @@ pub fn build_formerr_response(dns_data: &[u8]) -> Message {
 
 /// Builds a SERVFAIL (server failure) response from raw DNS data.
 /// Used when DNS resolution encounters an internal error.
-/// Extracts the transaction ID from the raw bytes to build a minimal error response.
+/// Uses the transaction ID extracted from the raw bytes; falls back to 0
+/// if the data is too short.
 pub fn build_servfail_response(dns_data: &[u8]) -> Message {
-    // Extract transaction ID from first 2 bytes, or use 0 as fallback
-    let id = if dns_data.len() >= 2 {
-        u16::from_be_bytes([dns_data[0], dns_data[1]])
-    } else {
-        0 // Fallback for truncated/empty queries
-    };
+    let id = extract_transaction_id(dns_data);
 
     let mut response = Message::new();
 
@@ -679,6 +691,41 @@ mod tests {
                 namespace: "default".to_string()
             }
         );
+    }
+
+    #[test]
+    fn test_aaaa_query_gets_no_a_record() {
+        use hickory_proto::op::{OpCode, Query};
+        use hickory_proto::rr::Name;
+        use std::str::FromStr;
+
+        // Build an AAAA query for a K8s service name
+        let name = Name::from_str("backend.default.svc.cluster.local.").unwrap();
+        let query = Query::query(name, RecordType::AAAA);
+        let mut message = Message::new();
+        message.set_id(1234);
+        message.set_message_type(MessageType::Query);
+        message.set_op_code(OpCode::Query);
+        message.set_recursion_desired(true);
+        message.add_query(query);
+        let packet = message.to_vec().unwrap();
+
+        let parsed = DnsQuery::parse(&packet).unwrap();
+        // Only a v4 VIP is available (as in production): the AAAA question
+        // must get an empty answer section, not an A record.
+        let response = parsed.build_response(Ipv4Addr::new(198, 18, 0, 1));
+        assert_eq!(response.answers().len(), 0);
+        assert_eq!(response.response_code(), ResponseCode::NoError);
+
+        // With a v6 address available, it must be answered as AAAA.
+        let response = parsed.build_response_with_ips(std::iter::once(IpAddr::V6(
+            std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+        )));
+        assert_eq!(response.answers().len(), 1);
+        match response.answers()[0].data() {
+            RData::AAAA(a) => assert_eq!(a.0, std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            _ => panic!("Expected AAAA record in response"),
+        }
     }
 
     /// Helper to build a test DNS query packet.

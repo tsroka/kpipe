@@ -29,20 +29,33 @@ pub async fn get_vips(State(vip_manager): State<VipManager>) -> Json<VipSnapshot
 pub async fn events(
     State(vip_manager): State<VipManager>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    // Subscribe FIRST, then take the snapshot: any update between subscribing
+    // and snapshotting is either a harmless duplicate (already in the snapshot)
+    // or delivered via the subscription. The reverse order would lose updates.
+    let rx = vip_manager.subscribe();
+
     // Get initial snapshot
     let mappings = vip_manager.get_all_target_mappings().await;
     let initial_vips: Vec<VipInfo> = mappings.into_iter().map(VipInfo::from).collect();
 
     let snapshot_event = VipEvent::Snapshot { vips: initial_vips };
 
-    // Subscribe to updates
-    let rx = vip_manager.subscribe();
-    let update_stream = BroadcastStream::new(rx).filter_map(|result| {
-        result.ok().map(|update| {
-            let event = VipEvent::from_update(update);
+    // Build update stream; on lag (slow client), re-emit a fresh snapshot
+    // instead of silently dropping deltas.
+    let update_stream = BroadcastStream::new(rx).then(move |result| {
+        let manager = vip_manager.clone();
+        async move {
+            let event = match result {
+                Ok(update) => VipEvent::from_update(update),
+                Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(_)) => {
+                    let mappings = manager.get_all_target_mappings().await;
+                    let vips = mappings.into_iter().map(VipInfo::from).collect();
+                    VipEvent::Snapshot { vips }
+                }
+            };
             let data = serde_json::to_string(&event).unwrap_or_default();
-            Ok(Event::default().data(data))
-        })
+            Ok::<_, Infallible>(Event::default().data(data))
+        }
     });
 
     // Create initial snapshot event

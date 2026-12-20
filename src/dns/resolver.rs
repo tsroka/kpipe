@@ -6,24 +6,24 @@
 //! - Uses interface-bound sockets to bypass TUN routing
 
 use anyhow::Result;
+use dashmap::DashMap;
 use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::rr::Record;
 use hickory_proto::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_proto::runtime::{RuntimeProvider, Spawn, TokioTime};
 use hickory_proto::xfer::Protocol;
 use hickory_proto::ProtoError;
 use hickory_resolver::config::{NameServerConfig, ResolverConfig, ResolverOpts};
 use hickory_resolver::name_server::GenericConnector;
-use hickory_resolver::Resolver;
+use hickory_resolver::{ResolveError, Resolver};
 use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::Mutex;
-use tokio::task::JoinSet;
 use tracing::{debug, info, trace, warn};
 
 use crate::dns::query::{build_formerr_response, DnsHandler, DnsQuery, K8sQueryType, PodDnsInfo};
@@ -54,16 +54,16 @@ impl InterfaceBoundRuntimeProvider {
 }
 
 /// Handle for spawning background tasks.
+///
+/// Spawns are fire-and-forget: the spawned future is handed to the tokio
+/// runtime directly (matching the stock hickory runtimes), instead of being
+/// collected into a shared `JoinSet` that would grow without bound.
 #[derive(Clone)]
-pub struct InterfaceBoundHandle {
-    join_set: Arc<Mutex<JoinSet<Result<(), ProtoError>>>>,
-}
+pub struct InterfaceBoundHandle;
 
 impl InterfaceBoundHandle {
     fn new() -> Self {
-        Self {
-            join_set: Arc::new(Mutex::new(JoinSet::new())),
-        }
+        Self
     }
 }
 
@@ -72,11 +72,7 @@ impl Spawn for InterfaceBoundHandle {
     where
         F: Future<Output = Result<(), ProtoError>> + Send + 'static,
     {
-        let join_set = self.join_set.clone();
-        tokio::spawn(async move {
-            let mut guard = join_set.lock().await;
-            guard.spawn(future);
-        });
+        tokio::spawn(future);
     }
 }
 
@@ -210,6 +206,61 @@ impl RuntimeProvider for InterfaceBoundRuntimeProvider {
 /// Type alias for our custom resolver.
 pub type InterfaceBoundResolver = Resolver<GenericConnector<InterfaceBoundRuntimeProvider>>;
 
+/// Returns true if a DNS name looks like a short K8s name (2 or 3 labels,
+/// no explicit K8s suffix like `.svc`). Such names may also be real external
+/// domains (e.g. `myapp.dev` when a namespace named `dev` exists), so a
+/// failed K8s validation for them should fall back to upstream resolution.
+fn is_short_k8s_name(name: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    if name.ends_with(".svc.cluster.local")
+        || name.ends_with(".svc")
+        || name.ends_with(".pod.cluster.local")
+        || name.ends_with(".pod")
+    {
+        return false;
+    }
+    matches!(name.split('.').count(), 2 | 3)
+}
+
+/// How long a successful K8s validation stays cached before re-validation.
+const VALIDATION_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Maximum number of cached validations before expired entries are purged.
+const VALIDATION_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Cache of recently validated K8s targets, so repeated DNS queries for the
+/// same service/pod don't hammer the Kubernetes API. Entries expire after
+/// [`VALIDATION_CACHE_TTL`]; expired entries are re-validated on next query.
+struct ValidationCache {
+    entries: DashMap<TargetId, Instant>,
+}
+
+impl ValidationCache {
+    fn new() -> Self {
+        Self {
+            entries: DashMap::default(),
+        }
+    }
+
+    /// Returns true if `target` was validated within the cache TTL.
+    fn is_fresh(&self, target: &TargetId) -> bool {
+        self.entries
+            .get(target)
+            .map(|entry| entry.elapsed() < VALIDATION_CACHE_TTL)
+            .unwrap_or(false)
+    }
+
+    /// Records a successful validation, purging expired entries if the cache
+    /// grows too large.
+    fn mark(&self, target: &TargetId) {
+        if self.entries.len() >= VALIDATION_CACHE_MAX_ENTRIES {
+            self.entries
+                .retain(|_, ts| ts.elapsed() < VALIDATION_CACHE_TTL);
+        }
+        self.entries.insert(target.clone(), Instant::now());
+    }
+}
+
 /// DNS resolver that handles K8s service resolution and upstream forwarding.
 pub struct DnsResolver {
     /// The hickory async resolver for upstream queries.
@@ -220,6 +271,8 @@ pub struct DnsResolver {
     vip_manager: VipManager,
     /// Kubernetes client for validating resources.
     k8s_client: Arc<K8sClient>,
+    /// Cache of recently validated targets to avoid repeated K8s API calls.
+    validation_cache: ValidationCache,
 }
 
 impl DnsResolver {
@@ -230,11 +283,18 @@ impl DnsResolver {
         vip_manager: VipManager,
         k8s_client: Arc<K8sClient>,
     ) -> Self {
-        // Configure resolver to use the upstream DNS server
+        // Configure resolver to use the upstream DNS server, preserving the
+        // system's search domains so short names get suffix expansion like
+        // system resolution would.
         let name_server =
             NameServerConfig::new(SocketAddr::new(dns_info.ip.into(), 53), Protocol::Udp);
 
-        let resolver_config = ResolverConfig::from_parts(None, vec![], vec![name_server]);
+        let search: Vec<hickory_proto::rr::Name> = dns_info
+            .search_domains
+            .iter()
+            .filter_map(|d| d.parse().ok())
+            .collect();
+        let resolver_config = ResolverConfig::from_parts(None, search, vec![name_server]);
 
         let mut resolver_opts = ResolverOpts::default();
         // Set reasonable timeouts
@@ -259,6 +319,7 @@ impl DnsResolver {
             dns_handler,
             vip_manager,
             k8s_client,
+            validation_cache: ValidationCache::new(),
         }
     }
 
@@ -292,10 +353,20 @@ impl DnsResolver {
             K8sQueryType::Pod(pod_info) => self.resolve_pod(pod_info).await,
             K8sQueryType::NotK8s => {
                 trace!("Not intercepting DNS query for {:?}", query_names);
-                return self.forward_query(&query, &query_names).await;
+                return self.forward_query(&query).await;
             }
         };
         let Some(target_id) = target_id else {
+            // Short names (e.g. `myapp.dev`) may collide with real external
+            // domains when the last label happens to be a known namespace.
+            // Fall back to upstream before giving up with NXDOMAIN.
+            if query_names.iter().any(|n| is_short_k8s_name(n)) {
+                trace!(
+                    "K8s validation failed for short name(s) {:?}, forwarding upstream",
+                    query_names
+                );
+                return self.forward_query(&query).await;
+            }
             return Ok(query.build_error_response(ResponseCode::NXDomain));
         };
 
@@ -324,14 +395,24 @@ impl DnsResolver {
     async fn resolve_service(&self, service_name: &str, namespace: &str) -> Option<TargetId> {
         // Validate that the service exists in Kubernetes before allocating a VIP
         let service = ServiceId::new(service_name, namespace);
+        let target = TargetId::Service(service.clone());
+        if self.validation_cache.is_fresh(&target) {
+            trace!(
+                "Service {}.{} recently validated, skipping K8s lookup",
+                service_name,
+                namespace
+            );
+            return Some(target);
+        }
         if let Err(e) = self.k8s_client.get_service_endpoints(&service).await {
-            info!(
+            debug!(
                 "Service {}.{} not found in K8s: {:?}",
                 service_name, namespace, e
             );
             return None;
         }
-        Some(TargetId::Service(service))
+        self.validation_cache.mark(&target);
+        Some(target)
     }
 
     /// Resolves a pod DNS query, validating it exists before allocating a VIP.
@@ -341,13 +422,17 @@ impl DnsResolver {
             PodDnsInfo::Ip { ip, namespace } => {
                 // Validate pod exists by IP before allocating VIP
                 let ip_str = ip.to_string();
-                if let Err(e) = self.k8s_client.get_pod_by_ip(&ip_str, namespace).await {
-                    debug!("Pod with IP {} not found in {}: {}", ip, namespace, e);
-                    return None;
-                }
                 let pod_name = ip_str.replace('.', "-");
-
-                PodId::new(&pod_name, namespace)
+                let pod_id = PodId::new(&pod_name, namespace);
+                let target = TargetId::Pod(pod_id.clone());
+                if !self.validation_cache.is_fresh(&target) {
+                    if let Err(e) = self.k8s_client.get_pod_by_ip(&ip_str, namespace).await {
+                        debug!("Pod with IP {} not found in {}: {}", ip, namespace, e);
+                        return None;
+                    }
+                    self.validation_cache.mark(&target);
+                }
+                pod_id
             }
             PodDnsInfo::StatefulSet {
                 pod_name,
@@ -355,78 +440,93 @@ impl DnsResolver {
                 namespace,
             } => {
                 // Validate StatefulSet pod exists before allocating VIP
-                if let Err(e) = self.k8s_client.get_pod_by_name(pod_name, namespace).await {
-                    info!("Pod {} not found in {}: {}", pod_name, namespace, e);
-                    return None;
+                let pod_id = PodId::new(pod_name, namespace);
+                let target = TargetId::Pod(pod_id.clone());
+                if !self.validation_cache.is_fresh(&target) {
+                    if let Err(e) = self.k8s_client.get_pod_by_name(pod_name, namespace).await {
+                        debug!("Pod {} not found in {}: {}", pod_name, namespace, e);
+                        return None;
+                    }
+                    self.validation_cache.mark(&target);
                 }
-
-                PodId::new(pod_name, namespace)
+                pod_id
             }
         };
         Some(TargetId::Pod(pod_id))
     }
 
     /// Forwards a parsed query to the upstream DNS server using hickory-resolver.
-    async fn forward_query(&self, query: &DnsQuery, query_names: &[String]) -> Result<Message> {
-        // Get the first question to forward
+    ///
+    /// Every question in the query is resolved (e.g. A+AAAA batches are common);
+    /// records from all questions are merged into a single response. If any
+    /// question fails, the response code reflects the first failure.
+    async fn forward_query(&self, query: &DnsQuery) -> Result<Message> {
         let questions = query.questions();
-        let question = match questions.first() {
-            Some(q) => q,
-            None => {
-                trace!("No questions in query, returning empty response");
-                return Ok(query.build_empty_response());
-            }
-        };
+        if questions.is_empty() {
+            trace!("No questions in query, returning empty response");
+            return Ok(query.build_empty_response());
+        }
 
-        trace!(
-            "Forwarding {:?} query for {} to upstream",
-            question.qtype,
-            question.name
-        );
+        let mut records: Vec<Record> = Vec::new();
+        let mut first_error: Option<ResolveError> = None;
 
-        // Use hickory-resolver to resolve with the actual record type
-        match self
-            .upstream_resolver
-            .lookup(&question.name, question.qtype)
-            .await
-        {
-            Ok(lookup) => {
-                trace!(
-                    "Upstream resolved {:?} for {} with {} records",
-                    query_names,
-                    question.name,
-                    lookup.records().len()
-                );
+        for question in &questions {
+            trace!(
+                "Forwarding {:?} query for {} to upstream",
+                question.qtype,
+                question.name
+            );
 
-                // Build response with all records from the lookup
-                Ok(query.build_response_with_records(lookup.records()))
-            }
-            Err(e) => {
-                // Determine appropriate DNS response code based on error type
-                let rcode = if e.is_nx_domain() {
-                    hickory_proto::op::ResponseCode::NXDomain
-                } else if e.is_no_records_found() {
-                    // Domain exists but no records of the requested type
-                    hickory_proto::op::ResponseCode::NoError
-                } else {
-                    // For other errors (timeout, network issues, etc.), return SERVFAIL
-                    hickory_proto::op::ResponseCode::ServFail
-                };
-
-                trace!(
-                    "Upstream DNS resolution failed for {}: {} (returning {:?})",
-                    question.name,
-                    e,
-                    rcode
-                );
-
-                if e.is_no_records_found() && !e.is_nx_domain() {
-                    // Return empty response for "no records" (domain exists)
-                    Ok(query.build_empty_response())
-                } else {
-                    Ok(query.build_error_response(rcode))
+            match self
+                .upstream_resolver
+                .lookup(&question.name, question.qtype)
+                .await
+            {
+                Ok(lookup) => {
+                    trace!(
+                        "Upstream resolved {:?} for {} with {} records",
+                        question.qtype,
+                        question.name,
+                        lookup.records().len()
+                    );
+                    records.extend(lookup.records().iter().cloned());
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        trace!(
+                            "Upstream DNS resolution failed for {}: {}",
+                            question.name,
+                            e
+                        );
+                    }
+                    first_error.get_or_insert(e);
                 }
             }
+        }
+
+        // All questions resolved successfully: single merged NoError response
+        let Some(error) = first_error else {
+            return Ok(query.build_response_with_records(&records));
+        };
+
+        // Determine appropriate DNS response code based on error type
+        let rcode = if error.is_nx_domain() {
+            hickory_proto::op::ResponseCode::NXDomain
+        } else if error.is_no_records_found() {
+            // Domain exists but no records of the requested type
+            hickory_proto::op::ResponseCode::NoError
+        } else {
+            // For other errors (timeout, network issues, etc.), return SERVFAIL
+            hickory_proto::op::ResponseCode::ServFail
+        };
+
+        trace!("Returning {:?} response for failed query", rcode);
+
+        if error.is_no_records_found() && !error.is_nx_domain() {
+            // Return empty response for "no records" (domain exists)
+            Ok(query.build_empty_response())
+        } else {
+            Ok(query.build_error_response(rcode))
         }
     }
 
@@ -435,5 +535,62 @@ impl DnsResolver {
         // For unparseable queries, return FORMERR (format error) response
         debug!("Cannot forward unparseable DNS query, returning FORMERR");
         Ok(build_formerr_response(dns_data))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_short_k8s_name, Duration, Instant, ServiceId, TargetId, ValidationCache};
+
+    #[test]
+    fn test_validation_cache_fresh_and_expiry() {
+        let cache = ValidationCache::new();
+        let target = TargetId::Service(ServiceId::new("redis", "default"));
+
+        // Unknown targets are not fresh.
+        assert!(!cache.is_fresh(&target));
+
+        // After a successful validation the target is fresh.
+        cache.mark(&target);
+        assert!(cache.is_fresh(&target));
+
+        // Backdate the entry beyond the TTL and it is stale again.
+        let stale = Instant::now() - (super::VALIDATION_CACHE_TTL + Duration::from_secs(1));
+        *cache.entries.get_mut(&target).unwrap() = stale;
+        assert!(!cache.is_fresh(&target));
+    }
+
+    #[test]
+    fn test_validation_cache_purges_expired_on_overflow() {
+        let cache = ValidationCache::new();
+        // Fill the cache to capacity with expired entries plus one fresh one.
+        let stale = Instant::now() - (super::VALIDATION_CACHE_TTL + Duration::from_secs(1));
+        for i in 0..super::VALIDATION_CACHE_MAX_ENTRIES {
+            let target = TargetId::Service(ServiceId::new(format!("svc-{}", i), "default"));
+            cache.entries.insert(target, stale);
+        }
+        // Marking a new target triggers the purge of expired entries.
+        let fresh = TargetId::Service(ServiceId::new("fresh", "default"));
+        cache.mark(&fresh);
+        assert!(cache.is_fresh(&fresh));
+        assert!(cache.entries.len() <= super::VALIDATION_CACHE_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn test_is_short_k8s_name() {
+        // Short names (2-3 labels) are candidates for upstream fallback.
+        assert!(is_short_k8s_name("myapp.dev"));
+        assert!(is_short_k8s_name("mysql-0.mysql.prod"));
+        assert!(is_short_k8s_name("redis.cache."));
+
+        // Explicit K8s suffixes are not short names.
+        assert!(!is_short_k8s_name("redis.cache.svc.cluster.local"));
+        assert!(!is_short_k8s_name("redis.cache.svc"));
+        assert!(!is_short_k8s_name("172-17-0-3.default.pod"));
+        assert!(!is_short_k8s_name("mysql-0.mysql.prod.svc.cluster.local"));
+
+        // Single-label and 4+ label names are not short K8s names.
+        assert!(!is_short_k8s_name("localhost"));
+        assert!(!is_short_k8s_name("a.b.c.d"));
     }
 }

@@ -85,7 +85,7 @@ impl StackBackend for SmoltcpBackend {
         use futures::StreamExt;
 
         let (stack, runner, udp_socket, tcp_listener) = StackBuilder::default()
-            .stack_buffer_size(512)
+            .stack_buffer_size(65535)
             .tcp_buffer_size(65535)
             .enable_udp(true)
             .enable_tcp(true)
@@ -124,7 +124,10 @@ impl StackBackend for SmoltcpBackend {
 
 impl NetworkStack {
     /// Creates a new network stack using the given TUN device (smoltcp backend).
-    pub async fn new(device: AsyncDevice) -> Result<Self> {
-        Self::create::<SmoltcpBackend>(device).await
+    ///
+    /// `tun_mtu` is the TUN device MTU used for IPv4 fragmentation of
+    /// oversized stack->TUN packets.
+    pub async fn new(device: AsyncDevice, tun_mtu: u16) -> Result<Self> {
+        Self::create::<SmoltcpBackend>(device, tun_mtu).await
     }
 }
